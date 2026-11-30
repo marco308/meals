@@ -86,6 +86,25 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(aisles, [Aisle(emoji: "🥬", label: "Fruit & veg")])
     }
 
+    func testRecipePhotoUploadSendsRawJPEGAndSurfacesConflict() async throws {
+        let recipeID = try XCTUnwrap(UUID(uuidString: "97124871-c81f-477f-9469-c9bd5d6aa0a9"))
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        StubProtocol.handler = { request in
+            XCTAssertEqual(request.httpMethod, "PUT")
+            XCTAssertEqual(request.url?.path, "/recipes/\(recipeID.uuidString.lowercased())/photo")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "image/jpeg")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer meals_test-token")
+            XCTAssertEqual(request.httpBody ?? request.streamedBody(), jpeg)
+            return (409, Data(#"{"detail":"Another photo was just saved."}"#.utf8))
+        }
+        do {
+            _ = try await client(protocolClass: StubProtocol.self).uploadRecipePhoto(id: recipeID, jpeg: jpeg)
+            XCTFail("expected the conflict")
+        } catch let error as APIError {
+            XCTAssertEqual(error, .server(status: 409, detail: "Another photo was just saved."))
+        }
+    }
+
     func testServerErrorSurfacesDetailVerbatim() async {
         StubProtocol.handler = { _ in
             (409, Data(#"{"detail": "plan 'w/c' is archived; create a new plan via POST /plans"}"#.utf8))

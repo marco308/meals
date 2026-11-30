@@ -39,6 +39,7 @@ final class Session {
             // to send email, or vice versa.
             upgrade = .ok
             canResetPassword = true
+            recipePhotoMaxBytes = nil
             // So does a token: it counts only while the field points at the
             // server that issued it.
             publishAccountState()
@@ -95,6 +96,8 @@ final class Session {
     /// and offering a button that turns out to be unavailable is a better
     /// failure than hiding one that would have worked.
     private(set) var canResetPassword = true
+    /// A byte limit is available only on a server that accepts new uploads.
+    private(set) var recipePhotoMaxBytes: Int?
 
     /// Told, synchronously, whenever who is signed in (or into which household)
     /// changes. The shopping list's cache and queue follow it
@@ -266,11 +269,13 @@ final class Session {
     /// the user hits a wall mid-task. Silent when offline — a server we can't
     /// reach can't refuse us either.
     func checkClientCompatibility() async {
-        guard let config = try? await api.clientConfig() else { return }
+        let requestedServer = serverURL
+        guard let config = try? await api.clientConfig(), serverURL == requestedServer else { return }
         upgrade = Upgrade(config: config, build: ClientIdentity.buildNumber)
         // Absent means an older server that never published the key, and those
         // do send reset codes — so only an explicit false takes the button away.
         canResetPassword = config.passwordResetEnabled ?? true
+        recipePhotoMaxBytes = config.recipePhotoUploads == true ? config.recipePhotoMaxBytes : nil
     }
 
     func dismissUpgradeNudge() {

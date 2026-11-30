@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 /// Correcting a recipe in the app (issue #29).
@@ -15,11 +16,12 @@ import SwiftUI
 struct RecipeEditorView: View {
     @Environment(RecipeStore.self) private var store
     @Environment(ShoppingListStore.self) private var listStore
+    @Environment(Session.self) private var session
     @Environment(\.dismiss) private var dismiss
 
-    let recipe: Recipe
     let onSaved: (Recipe) -> Void
 
+    @State private var savedRecipe: Recipe
     @State private var title: String
     @State private var servings: String
     @State private var prepMinutes: String
@@ -32,16 +34,25 @@ struct RecipeEditorView: View {
     @State private var addingLine = false
     @State private var isSaving = false
     @State private var errorMessage: String?
+    @State private var pickedPhoto: PhotosPickerItem?
+    @State private var photoToCrop: PhotoSelection?
+    @State private var selectedPhoto: CGImage?
+    @State private var removeUploadedPhoto = false
+
+    private struct PhotoSelection: Identifiable {
+        let id = UUID()
+        let image: CGImage
+    }
 
     init(recipe: Recipe, onSaved: @escaping (Recipe) -> Void) {
-        self.recipe = recipe
         self.onSaved = onSaved
+        _savedRecipe = State(initialValue: recipe)
         _title = State(initialValue: recipe.title)
         _servings = State(initialValue: recipe.servings.map(String.init) ?? "")
         _prepMinutes = State(initialValue: recipe.prepMinutes.map(String.init) ?? "")
         _cookMinutes = State(initialValue: recipe.cookMinutes.map(String.init) ?? "")
         _tags = State(initialValue: recipe.tags.joined(separator: ", "))
-        _imageUrl = State(initialValue: recipe.imageUrl ?? "")
+        _imageUrl = State(initialValue: recipe.imageUploaded == true ? "" : recipe.imageUrl ?? "")
         _instructions = State(initialValue: recipe.instructions ?? "")
         _lines = State(
             initialValue: recipe.ingredients.map(\.editable)
@@ -51,7 +62,7 @@ struct RecipeEditorView: View {
     /// The original lines, in the shape the editor holds them, so "did an
     /// ingredient actually change?" is a straight comparison.
     private var originalLines: [(String, Double?, String?)] {
-        recipe.ingredients.map(\.editable).map { ($0.name, $0.quantity, $0.unit) }
+        savedRecipe.ingredients.map(\.editable).map { ($0.name, $0.quantity, $0.unit) }
     }
 
     private var ingredientsChanged: Bool {
@@ -66,9 +77,11 @@ struct RecipeEditorView: View {
     /// app will actually load, so a typo is caught here rather than showing as
     /// a permanently blank image.
     private var imageUrlIsUsable: Bool { RecipeImageURL.parse(trimmedImageUrl) != nil }
+    private var isLoadingPhoto: Bool { pickedPhoto != nil }
 
     private var canSave: Bool {
-        !title.trimmingCharacters(in: .whitespaces).isEmpty && (trimmedImageUrl.isEmpty || imageUrlIsUsable)
+        !isLoadingPhoto && !title.trimmingCharacters(in: .whitespaces).isEmpty
+            && (selectedPhoto != nil || trimmedImageUrl.isEmpty || imageUrlIsUsable)
     }
 
     var body: some View {
@@ -94,34 +107,7 @@ struct RecipeEditorView: View {
                     .textInputAutocapitalization(.never)
             }
 
-            Section {
-                TextField("https://…", text: $imageUrl, axis: .vertical)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .lineLimit(1...3)
-                if !trimmedImageUrl.isEmpty {
-                    HStack(spacing: 12) {
-                        RecipeThumbnail(imageUrl: trimmedImageUrl, size: 64)
-                        if imageUrlIsUsable {
-                            Text("Preview")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("Needs to start with http:// or https://")
-                                .font(.footnote)
-                                .foregroundStyle(.red)
-                        }
-                        Spacer()
-                        Button("Remove", role: .destructive) { imageUrl = "" }
-                            .font(.footnote)
-                    }
-                }
-            } header: {
-                Text("Photo")
-            } footer: {
-                Text("Ingested recipes usually bring their own photo. Paste a different image address to replace it, or clear the field for none.")
-            }
+            photoSection
 
             Section {
                 ForEach(lines) { line in
@@ -169,13 +155,28 @@ struct RecipeEditorView: View {
                 Text("Saved corrections are kept: re-ingesting the source URL won't overwrite them.")
             }
         }
+        .disabled(isSaving)
+        .interactiveDismissDisabled(isSaving)
         .navigationTitle("Edit recipe")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { dismiss() }
+                    .disabled(isSaving)
+            }
             ToolbarItem(placement: .confirmationAction) {
                 Button("Save") { save() }
                     .disabled(isSaving || !canSave)
                     .fontWeight(.semibold)
+            }
+        }
+        .task(id: pickedPhoto) {
+            guard let pickedPhoto else { return }
+            await loadPhoto(pickedPhoto)
+        }
+        .sheet(item: $photoToCrop) { selection in
+            RecipePhotoCropView(image: selection.image) {
+                selectedPhoto = $0
             }
         }
         .sheet(item: $editingLine) { line in
@@ -193,36 +194,151 @@ struct RecipeEditorView: View {
         }
     }
 
+    private var photoSection: some View {
+        Section("Photo") {
+            if let preview = selectedPhoto {
+                HStack(spacing: 12) {
+                    Image(decorative: preview, scale: 1)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(.rect(cornerRadius: 8))
+                        .frame(maxWidth: 144, maxHeight: 112)
+                    Text("Preview")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Button("Discard Selected Photo") { selectedPhoto = nil }
+            } else {
+                TextField(savedRecipe.imageUploaded == true ? "Replace with image URL" : "https://…",
+                          text: $imageUrl, axis: .vertical)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .lineLimit(1...3)
+
+                if !trimmedImageUrl.isEmpty {
+                    photoPreview(trimmedImageUrl, valid: imageUrlIsUsable)
+                    Button("Clear Image URL") { imageUrl = "" }
+                } else if removeUploadedPhoto {
+                    Button("Undo Remove Photo") { removeUploadedPhoto = false }
+                } else if savedRecipe.imageUploaded == true {
+                    photoPreview(savedRecipe.imageUrl, valid: true)
+                    Button("Remove Photo", role: .destructive) { removeUploadedPhoto = true }
+                }
+            }
+
+            if session.recipePhotoMaxBytes != nil {
+                PhotosPicker(selection: $pickedPhoto, matching: .images, preferredItemEncoding: .current) {
+                    Label("Choose from Photos", systemImage: "photo")
+                }
+                .disabled(isLoadingPhoto)
+            }
+            if isLoadingPhoto { ProgressView("Loading photo…") }
+        }
+    }
+
+    private func photoPreview(_ url: String?, valid: Bool) -> some View {
+        HStack(spacing: 12) {
+            RecipeThumbnail(imageUrl: url, size: 64)
+            Text(valid ? "Preview" : "Needs to start with http:// or https://")
+                .font(.footnote)
+                .foregroundStyle(valid ? Color.secondary : Color.red)
+        }
+    }
+
+    private func loadPhoto(_ item: PhotosPickerItem) async {
+        errorMessage = nil
+        defer { pickedPhoto = nil }
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                throw RecipePhoto.Failure.unreadable
+            }
+            let image = try await Task.detached { try RecipePhoto.open(data) }.value
+            try Task.checkCancellation()
+            photoToCrop = PhotoSelection(image: image)
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     private func save() {
+        guard !isSaving, canSave else { return }
         isSaving = true
         errorMessage = nil
-        let parsedTags = tags.split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-            .filter { !$0.isEmpty }
         Task {
             defer { isSaving = false }
+            var fieldsSaved = false
             do {
-                let updated = try await store.update(
-                    id: recipe.id,
-                    title: title.trimmingCharacters(in: .whitespaces),
-                    servings: .some(Int(servings)),
-                    prepMinutes: .some(Int(prepMinutes)),
-                    cookMinutes: .some(Int(cookMinutes)),
-                    imageUrl: .some(trimmedImageUrl.isEmpty ? nil : trimmedImageUrl),
-                    instructions: .some(instructions.isEmpty ? nil : instructions),
-                    tags: parsedTags,
-                    ingredients: ingredientsChanged ? lines : nil
-                )
-                // The server re-synced every meal using this recipe; pull the
-                // recalculated list in, since seeing it is the point.
-                if ingredientsChanged { await listStore.sync() }
-                onSaved(updated)
+                var jpeg: Data?
+                if let selectedPhoto {
+                    guard let maxBytes = session.recipePhotoMaxBytes else {
+                        errorMessage = "Photo uploads are unavailable on this server."
+                        return
+                    }
+                    jpeg = try await Task.detached { try RecipePhoto.jpeg(selectedPhoto, maxBytes: maxBytes) }.value
+                }
+
+                fieldsSaved = try await saveFields()
+                if let jpeg {
+                    onSaved(try await store.uploadPhoto(id: savedRecipe.id, jpeg: jpeg))
+                } else if removeUploadedPhoto && trimmedImageUrl.isEmpty {
+                    onSaved(try await store.removePhoto(id: savedRecipe.id))
+                }
                 dismiss()
             } catch {
                 // Unit rejections carry the exact conversion ("2 tbsp → 30 ml")
                 // — far more use than "couldn't save".
-                errorMessage = error.localizedDescription
+                errorMessage = fieldsSaved
+                    ? "Recipe changes were saved. The photo change failed. \(error.localizedDescription)"
+                    : error.localizedDescription
             }
         }
+    }
+
+    private func saveFields() async throws -> Bool {
+        // The outer optional distinguishes an untouched field from an explicit clear.
+        func change<Value: Equatable>(_ value: Value, from saved: Value) -> Value? {
+            value == saved ? nil : .some(value)
+        }
+
+        let titleChange = change(title.trimmingCharacters(in: .whitespaces),
+                                 from: savedRecipe.title.trimmingCharacters(in: .whitespaces))
+        let servingsChange = change(Int(servings), from: savedRecipe.servings)
+        let prepChange = change(Int(prepMinutes), from: savedRecipe.prepMinutes)
+        let cookChange = change(Int(cookMinutes), from: savedRecipe.cookMinutes)
+        let instructionsChange: String?? = change(instructions, from: savedRecipe.instructions ?? "")
+            .map { $0.isEmpty ? nil : $0 }
+        let tagsChange = change(tags, from: savedRecipe.tags.joined(separator: ", ")).map { draft in
+            draft.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                .filter { !$0.isEmpty }
+        }
+        let oldLink = savedRecipe.imageUploaded == true ? "" : (savedRecipe.imageUrl ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let linkChange: String?? = selectedPhoto == nil
+            ? change(trimmedImageUrl, from: oldLink).map { $0.isEmpty ? nil : $0 }
+            : nil
+        let ingredientChange = ingredientsChanged ? lines : nil
+
+        guard titleChange != nil || servingsChange != nil || prepChange != nil || cookChange != nil
+            || instructionsChange != nil || tagsChange != nil || linkChange != nil || ingredientChange != nil
+        else { return false }
+
+        let updated = try await store.update(
+            id: savedRecipe.id,
+            title: titleChange, servings: servingsChange, prepMinutes: prepChange, cookMinutes: cookChange,
+            imageUrl: linkChange, instructions: instructionsChange, tags: tagsChange, ingredients: ingredientChange
+        )
+        savedRecipe = updated
+        onSaved(updated)
+        // The server can normalize these. A photo retry should keep the saved values.
+        if tagsChange != nil { tags = updated.tags.joined(separator: ", ") }
+        if ingredientChange != nil {
+            lines = updated.ingredients.map(\.editable)
+            await listStore.sync()
+        }
+        return true
     }
 }

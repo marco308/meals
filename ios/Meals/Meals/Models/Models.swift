@@ -177,6 +177,8 @@ struct ClientConfig: Codable, Equatable, Sendable {
     /// mean "assume it works" rather than a decode failure that would take the
     /// whole config — including the upgrade floor — down with it.
     let passwordResetEnabled: Bool?
+    var recipePhotoUploads: Bool? = nil
+    var recipePhotoMaxBytes: Int? = nil
 }
 
 struct RecipeSummary: Codable, Identifiable, Equatable, Sendable {
@@ -316,6 +318,7 @@ struct Recipe: Codable, Identifiable, Equatable, Sendable {
     let parseSource: String
     let edited: Bool
     let ingredients: [RecipeLine]
+    var imageUploaded: Bool? = nil
     var timesCooked: Int? = nil
     var lastCookedAt: String? = nil
     // Cook mode (Q29). Optional so an older server and an older cache still

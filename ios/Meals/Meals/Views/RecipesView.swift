@@ -420,12 +420,6 @@ struct RecipeDetailView: View {
             NavigationStack {
                 RecipeEditorView(recipe: recipe) { updated in
                     self.recipe = updated
-                    showEditor = false
-                }
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") { showEditor = false }
-                    }
                 }
             }
         }
