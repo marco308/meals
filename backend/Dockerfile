@@ -9,7 +9,7 @@
 # a republished tag; Dependabot's docker entry moves the pins. uv is its own
 # FROM stage rather than an inline COPY --from so Dependabot can see it.
 FROM ghcr.io/astral-sh/uv:0.13@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d AS uv
-FROM python:3.14-slim-bookworm@sha256:3fe1a0b6c2d6b2ebb572906cdabeca75aeb558c0c17db5ffefbcf8094871c32b
+FROM python:3.14-slim-bookworm@sha256:e60ad028afdcdd14772a3d46decf0eaf616720f9102aeb4397a2045ff6718c3d
 COPY --from=uv /uv /uvx /usr/local/bin/
 
 WORKDIR /srv/meals
