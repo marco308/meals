@@ -10,7 +10,9 @@
 // Signatures are a JSON list on the `cla-signatures` branch, matched on the
 // GitHub user id so a renamed account stays signed. A contributor signs by
 // commenting PHRASE on a pull request they're part of; anyone can comment
-// "recheck" to run it again.
+// "recheck" to run it again. Every run looks through all the pull request's
+// comments for signatures, so one whose run was cancelled by a newer run on the
+// same pull request still counts.
 
 const PHRASE = "I have read the CLA and I agree to it.";
 const BRANCH = "cla-signatures";
@@ -25,13 +27,10 @@ const isSignature = (body) => normalise(body) === normalise(PHRASE);
 
 const isBot = (user) => !user || user.type === "Bot" || user.login.endsWith("[bot]");
 
-module.exports = async ({ github, context, core }) => {
+// The check for one pull request. cla.yml runs it once per number that
+// pullRequestNumbers found, one run at a time for each pull request.
+module.exports = async ({ github, context, core, number }) => {
   const { owner, repo } = context.repo;
-  const number = await pullRequestNumber(github, context);
-  if (!number) {
-    core.info("No open pull request for this run, nothing to check");
-    return;
-  }
   const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
   if (pr.state !== "open" || isBot(pr.user)) {
     core.info(`#${number}: closed or opened by a bot, nothing to check`);
@@ -75,27 +74,33 @@ module.exports = async ({ github, context, core }) => {
   const { list: signatures } = await readSignatures(github, owner, repo);
   const signed = new Set(signatures.map((s) => s.id));
 
-  // A signature in this very comment counts once it's recorded.
-  const comment = context.payload.comment;
-  if (
-    context.eventName === "issue_comment" &&
-    comment &&
-    isSignature(comment.body) &&
-    contributors.has(comment.user.id) &&
-    !signed.has(comment.user.id)
-  ) {
+  // Signatures from this pull request's comments that aren't recorded yet,
+  // the first one from each contributor.
+  const comments = await github.paginate(github.rest.issues.listComments, {
+    owner, repo, issue_number: number, per_page: 100,
+  });
+  const newSignatures = new Map();
+  for (const c of comments) {
+    const id = c.user?.id;
+    if (contributors.has(id) && !signed.has(id) && !newSignatures.has(id) && isSignature(c.body)) {
+      newSignatures.set(id, c);
+    }
+  }
+  if (newSignatures.size) {
     const { data: cla } = await github.rest.repos.getContent({
       owner, repo, path: "CLA.md", ref: repoInfo.default_branch,
     });
-    await recordSignature(github, owner, repo, repoInfo.default_branch, {
-      login: comment.user.login,
-      id: comment.user.id,
-      signed_at: comment.created_at,
-      pull_request: number,
-      comment: comment.html_url,
-      cla_blob: cla.sha,
-    });
-    signed.add(comment.user.id);
+    for (const [id, c] of newSignatures) {
+      await recordSignature(github, owner, repo, repoInfo.default_branch, {
+        login: c.user.login,
+        id,
+        signed_at: c.created_at,
+        pull_request: number,
+        comment: c.html_url,
+        cla_blob: cla.sha,
+      });
+      signed.add(id);
+    }
   }
 
   const missing = [...contributors].filter(([id]) => !signed.has(id)).map(([, login]) => login);
@@ -105,20 +110,28 @@ module.exports = async ({ github, context, core }) => {
     allSigned ? "success" : "failure",
     allSigned ? "Everyone has agreed to the CLA" : "Waiting for the CLA to be agreed",
   );
-  await updateComment(github, owner, repo, number, claUrl, missing, unlinked, allSigned);
+  await updateComment(github, owner, repo, number, comments, claUrl, missing, unlinked, allSigned);
 };
 
-// A comment carries its pull request. A workflow_run from a fork has an empty
-// pull_requests list, so find the open pull request by its head branch instead.
-async function pullRequestNumber(github, context) {
+// The pull requests a run is for. A comment carries its own. A workflow_run
+// from a fork has an empty pull_requests list, so look for open pull requests
+// whose head is the run's commit; a branch can be open against more than one
+// base, so every match is checked. One whose head has moved on since is left
+// to the newer push's run.
+async function pullRequestNumbers(github, context) {
   const { owner, repo } = context.repo;
   const { issue, workflow_run: run } = context.payload;
-  if (issue) return issue.number;
-  if (!run?.head_repository) return undefined;
-  const { data: prs } = await github.rest.pulls.list({
-    owner, repo, state: "open", head: `${run.head_repository.owner.login}:${run.head_branch}`,
+  if (issue) return [issue.number];
+  if (!run) return [];
+  const linked = (run.pull_requests || [])
+    .filter((p) => p.head.sha === run.head_sha && p.base.repo.id === context.payload.repository.id)
+    .map((p) => p.number);
+  if (linked.length) return linked;
+  if (!run.head_repository) return [];
+  const prs = await github.paginate(github.rest.pulls.list, {
+    owner, repo, state: "open", head: `${run.head_repository.owner.login}:${run.head_branch}`, per_page: 100,
   });
-  return prs[0]?.number;
+  return prs.filter((p) => p.head.sha === run.head_sha).map((p) => p.number);
 }
 
 async function readSignatures(github, owner, repo) {
@@ -157,10 +170,7 @@ async function recordSignature(github, owner, repo, defaultBranch, signature) {
   }
 }
 
-async function updateComment(github, owner, repo, number, claUrl, missing, unlinked, allSigned) {
-  const comments = await github.paginate(github.rest.issues.listComments, {
-    owner, repo, issue_number: number, per_page: 100,
-  });
+async function updateComment(github, owner, repo, number, comments, claUrl, missing, unlinked, allSigned) {
   const existing = comments.find((c) => isBot(c.user) && (c.body || "").includes(MARKER));
 
   let body;
@@ -207,3 +217,4 @@ async function updateComment(github, owner, repo, number, claUrl, missing, unlin
 }
 
 module.exports.isSignature = isSignature;
+module.exports.pullRequestNumbers = pullRequestNumbers;

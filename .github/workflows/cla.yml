@@ -6,7 +6,7 @@ name: CLA
 #
 # Started by cla-request.yml finishing on a pull request (workflow_run), or by a
 # comment. Both run main's copy of this file with a token that can comment and
-# set a status, even for a pull request from a fork. That token is why this job
+# set a status, even for a pull request from a fork. That token is why these jobs
 # only ever checks out the default branch: the pull request's own code is never
 # fetched or run here.
 
@@ -17,19 +17,13 @@ on:
   issue_comment:
     types: [created]
 
-concurrency:
-  group: cla-${{ github.event.issue.number || format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) }}
-  cancel-in-progress: false
-
-permissions:
-  contents: write # the signatures file on the cla-signatures branch
-  pull-requests: write
-  issues: write
-  statuses: write
+permissions: {}
 
 jobs:
-  cla:
-    name: CLA
+  # Which pull requests this run is for, so the check below can be queued per
+  # pull request whether a push or a comment started it.
+  resolve:
+    name: Find the pull request
     # A comment only matters if it's on a pull request and is a signature or
     # "recheck" (contains and == ignore case here).
     if: >-
@@ -37,6 +31,45 @@ jobs:
       (github.event.issue.pull_request &&
        (contains(github.event.comment.body, 'I have read the CLA') || github.event.comment.body == 'recheck'))
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      numbers: ${{ steps.find.outputs.numbers }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - id: find
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { pullRequestNumbers } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/cla.js`);
+            const numbers = await pullRequestNumbers(github, context);
+            core.info(`Pull requests to check: ${numbers.join(", ") || "none"}`);
+            core.setOutput("numbers", JSON.stringify(numbers));
+
+  cla:
+    name: CLA
+    needs: resolve
+    if: needs.resolve.outputs.numbers != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        number: ${{ fromJSON(needs.resolve.outputs.numbers) }}
+    # One check at a time per pull request, so a run that read the signatures
+    # before someone signed can't overwrite the newer run's result. A run that
+    # gets cancelled while waiting loses nothing: every run reads all comments.
+    concurrency:
+      group: cla-${{ matrix.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: write # the signatures file on the cla-signatures branch
+      pull-requests: write
+      issues: write
+      statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,7 +77,9 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ matrix.number }}
         with:
           script: |
             const cla = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/cla.js`);
-            await cla({ github, context, core });
+            await cla({ github, context, core, number: Number(process.env.PR_NUMBER) });
