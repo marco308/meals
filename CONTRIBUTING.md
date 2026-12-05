@@ -27,7 +27,7 @@ issues and pull requests are welcome.
 | Path | Licence | What you're granting |
 |---|---|---|
 | everything except `ios/` | [AGPL-3.0](LICENSE) | The usual inbound=outbound: your contribution is licensed to the project under the AGPL too. Nothing to sign. |
-| `ios/` | [source-available](ios/LICENSE) | You must sign a CLA before it can be merged. |
+| `ios/` | [source-available](ios/LICENSE) | You must agree to the [CLA](CLA.md) before it can be merged. |
 
 The `ios/` carve-out exists because the App Store's terms and the GPL family
 conflict, so the app can only be shipped there if one person holds the rights to
@@ -36,8 +36,9 @@ agreement**: you keep your copyright, and you grant an irrevocable licence to
 use your contribution in the App Store build, including in a commercially
 licensed version.
 
-There is no automated CLA bot yet. If you want to contribute to `ios/`, say so
-in the issue and it'll get sorted out by email before you spend time on code.
+The agreement is [CLA.md](CLA.md). A bot checks every pull request that
+changes `ios/`, and the first time it asks you to agree by replying to the pull
+request with one sentence. That covers your later pull requests too.
 Contributions to the backend, MCP server or skill need none of this.
 
 ## Running things
