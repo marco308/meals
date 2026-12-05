@@ -4,18 +4,21 @@ name: CLA
 # CLA.md, because the iPhone app ships on the App Store under its own licence.
 # The logic is in .github/scripts/cla.js.
 #
-# pull_request_target, so a pull request from a fork gets a token that can
-# comment and set a status. That token is why this job only ever checks out the
-# default branch: the pull request's own code is never fetched or run here.
+# Started by cla-request.yml finishing on a pull request (workflow_run), or by a
+# comment. Both run main's copy of this file with a token that can comment and
+# set a status, even for a pull request from a fork. That token is why this job
+# only ever checks out the default branch: the pull request's own code is never
+# fetched or run here.
 
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize]
+  workflow_run:
+    workflows: [CLA request]
+    types: [completed]
   issue_comment:
     types: [created]
 
 concurrency:
-  group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: cla-${{ github.event.issue.number || format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) }}
   cancel-in-progress: false
 
 permissions:
@@ -30,7 +33,7 @@ jobs:
     # A comment only matters if it's on a pull request and is a signature or
     # "recheck" (contains and == ignore case here).
     if: >-
-      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
       (github.event.issue.pull_request &&
        (contains(github.event.comment.body, 'I have read the CLA') || github.event.comment.body == 'recheck'))
     runs-on: ubuntu-latest

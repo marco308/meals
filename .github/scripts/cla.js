@@ -4,7 +4,8 @@
 //
 // It never reads the pull request's code, only its file list, its commits and
 // its comments through the API, because it runs with a write token on
-// pull requests from forks.
+// pull requests from forks. It's started by a comment, or by cla-request.yml
+// finishing on a push (workflow_run).
 //
 // Signatures are a JSON list on the `cla-signatures` branch, matched on the
 // GitHub user id so a renamed account stays signed. A contributor signs by
@@ -26,7 +27,11 @@ const isBot = (user) => !user || user.type === "Bot" || user.login.endsWith("[bo
 
 module.exports = async ({ github, context, core }) => {
   const { owner, repo } = context.repo;
-  const number = context.payload.pull_request?.number ?? context.payload.issue?.number;
+  const number = await pullRequestNumber(github, context);
+  if (!number) {
+    core.info("No open pull request for this run, nothing to check");
+    return;
+  }
   const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
   if (pr.state !== "open" || isBot(pr.user)) {
     core.info(`#${number}: closed or opened by a bot, nothing to check`);
@@ -102,6 +107,19 @@ module.exports = async ({ github, context, core }) => {
   );
   await updateComment(github, owner, repo, number, claUrl, missing, unlinked, allSigned);
 };
+
+// A comment carries its pull request. A workflow_run from a fork has an empty
+// pull_requests list, so find the open pull request by its head branch instead.
+async function pullRequestNumber(github, context) {
+  const { owner, repo } = context.repo;
+  const { issue, workflow_run: run } = context.payload;
+  if (issue) return issue.number;
+  if (!run?.head_repository) return undefined;
+  const { data: prs } = await github.rest.pulls.list({
+    owner, repo, state: "open", head: `${run.head_repository.owner.login}:${run.head_branch}`,
+  });
+  return prs[0]?.number;
+}
 
 async function readSignatures(github, owner, repo) {
   try {
