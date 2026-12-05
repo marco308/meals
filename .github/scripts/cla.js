@@ -39,24 +39,90 @@ module.exports = async ({ github, context, core, number }) => {
 
   const { data: repoInfo } = await github.rest.repos.get({ owner, repo });
   const claUrl = `https://github.com/${owner}/${repo}/blob/${repoInfo.default_branch}/CLA.md`;
-  const setStatus = (state, description) =>
-    github.rest.repos.createCommitStatus({
-      owner, repo, sha: pr.head.sha, state, context: STATUS, description, target_url: claUrl,
-    });
 
+  // The status belongs to the commit, and every open pull request from the
+  // same branch (one per base) shares it. So each run checks all of them and
+  // they all write the same answer, whichever finishes last.
+  const checks = [];
+  for (const p of await sameHead(github, owner, repo, pr)) {
+    checks.push({ pr: p, ...(await requirements(github, owner, repo, p)) });
+  }
+
+  const { list: signatures } = await readSignatures(github, owner, repo);
+  const signed = new Set(signatures.map((s) => s.id));
+
+  // Signatures in those pull requests' comments that aren't recorded yet, the
+  // first one from each contributor.
+  const newSignatures = new Map();
+  for (const c of checks.filter((c) => c.touchesIos)) {
+    for (const comment of c.comments) {
+      const id = comment.user?.id;
+      if (c.contributors.has(id) && !signed.has(id) && !newSignatures.has(id) && isSignature(comment.body)) {
+        newSignatures.set(id, { comment, number: c.pr.number });
+      }
+    }
+  }
+  if (newSignatures.size) {
+    const { data: cla } = await github.rest.repos.getContent({
+      owner, repo, path: "CLA.md", ref: repoInfo.default_branch,
+    });
+    for (const [id, { comment, number: signedOn }] of newSignatures) {
+      await recordSignature(github, owner, repo, repoInfo.default_branch, {
+        login: comment.user.login,
+        id,
+        signed_at: comment.created_at,
+        pull_request: signedOn,
+        comment: comment.html_url,
+        cla_blob: cla.sha,
+      });
+      signed.add(id);
+    }
+  }
+
+  for (const c of checks.filter((c) => c.touchesIos)) {
+    c.missing = [...c.contributors].filter(([id]) => !signed.has(id)).map(([, login]) => login);
+    c.allSigned = c.missing.length === 0 && c.unlinked.length === 0;
+  }
+  const [state, description] = checks.every((c) => !c.touchesIos)
+    ? ["success", "No changes under ios/, so no CLA needed"]
+    : checks.every((c) => !c.touchesIos || c.allSigned)
+      ? ["success", "Everyone has agreed to the CLA"]
+      : ["failure", "Waiting for the CLA to be agreed"];
+  await github.rest.repos.createCommitStatus({
+    owner, repo, sha: pr.head.sha, state, context: STATUS, description, target_url: claUrl,
+  });
+
+  const self = checks.find((c) => c.pr.number === number);
+  if (self?.touchesIos) {
+    await updateComment(
+      github, owner, repo, number, self.comments, claUrl, self.missing, self.unlinked, self.allSigned,
+    );
+  }
+};
+
+// Open pull requests from the same branch at the same commit, this one
+// included.
+async function sameHead(github, owner, repo, pr) {
+  if (!pr.head.repo) return [pr];
+  const prs = await github.paginate(github.rest.pulls.list, {
+    owner, repo, state: "open", head: `${pr.head.repo.owner.login}:${pr.head.ref}`, per_page: 100,
+  });
+  const same = prs.filter((p) => p.head.sha === pr.head.sha && p.number !== pr.number);
+  return [pr, ...same];
+}
+
+// What one pull request needs: whether it touches ios/, everyone who wrote
+// part of it (its author and every commit author; the repository owner holds
+// the rights already), commits not linked to an account, and its comments.
+async function requirements(github, owner, repo, pr) {
   const files = await github.paginate(github.rest.pulls.listFiles, {
-    owner, repo, pull_number: number, per_page: 100,
+    owner, repo, pull_number: pr.number, per_page: 100,
   });
   const touchesIos = files.some(
     (f) => f.filename.startsWith("ios/") || (f.previous_filename || "").startsWith("ios/"),
   );
-  if (!touchesIos) {
-    await setStatus("success", "No changes under ios/, so no CLA needed");
-    return;
-  }
+  if (!touchesIos) return { touchesIos };
 
-  // Everyone who wrote part of it: the pull request's author and every commit
-  // author. The repository owner holds the rights already.
   const contributors = new Map();
   const unlinked = [];
   const add = (user) => {
@@ -64,54 +130,17 @@ module.exports = async ({ github, context, core, number }) => {
   };
   add(pr.user);
   const commits = await github.paginate(github.rest.pulls.listCommits, {
-    owner, repo, pull_number: number, per_page: 100,
+    owner, repo, pull_number: pr.number, per_page: 100,
   });
   for (const c of commits) {
     if (c.author) add(c.author);
     else unlinked.push(c.sha.slice(0, 7));
   }
-
-  const { list: signatures } = await readSignatures(github, owner, repo);
-  const signed = new Set(signatures.map((s) => s.id));
-
-  // Signatures from this pull request's comments that aren't recorded yet,
-  // the first one from each contributor.
   const comments = await github.paginate(github.rest.issues.listComments, {
-    owner, repo, issue_number: number, per_page: 100,
+    owner, repo, issue_number: pr.number, per_page: 100,
   });
-  const newSignatures = new Map();
-  for (const c of comments) {
-    const id = c.user?.id;
-    if (contributors.has(id) && !signed.has(id) && !newSignatures.has(id) && isSignature(c.body)) {
-      newSignatures.set(id, c);
-    }
-  }
-  if (newSignatures.size) {
-    const { data: cla } = await github.rest.repos.getContent({
-      owner, repo, path: "CLA.md", ref: repoInfo.default_branch,
-    });
-    for (const [id, c] of newSignatures) {
-      await recordSignature(github, owner, repo, repoInfo.default_branch, {
-        login: c.user.login,
-        id,
-        signed_at: c.created_at,
-        pull_request: number,
-        comment: c.html_url,
-        cla_blob: cla.sha,
-      });
-      signed.add(id);
-    }
-  }
-
-  const missing = [...contributors].filter(([id]) => !signed.has(id)).map(([, login]) => login);
-  const allSigned = missing.length === 0 && unlinked.length === 0;
-
-  await setStatus(
-    allSigned ? "success" : "failure",
-    allSigned ? "Everyone has agreed to the CLA" : "Waiting for the CLA to be agreed",
-  );
-  await updateComment(github, owner, repo, number, comments, claUrl, missing, unlinked, allSigned);
-};
+  return { touchesIos, contributors, unlinked, comments };
+}
 
 // The pull requests a run is for. A comment carries its own. A workflow_run
 // from a fork has an empty pull_requests list, so look for open pull requests
