@@ -1,0 +1,20 @@
+name: CLA request
+
+# A pull request from a fork only ever gets a read-only token, so this job does
+# nothing but finish. Its finishing starts cla.yml through workflow_run, which
+# runs main's copy of the check with a token that can comment and set the CLA
+# status. GitHub blocks pull_request_target on public repositories, which is why
+# it's done in two steps.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  request:
+    name: CLA request
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "The CLA check runs in cla.yml once this finishes."
