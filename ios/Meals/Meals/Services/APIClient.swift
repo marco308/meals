@@ -85,7 +85,8 @@ struct APIClient: Sendable {
     }
 
     private func request(
-        _ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil
+        _ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil,
+        contentType: String = "application/json"
     ) throws -> URLRequest {
         guard let baseURL else { throw APIError.invalidURL }
         var components = URLComponents(url: baseURL.appending(path: path), resolvingAgainstBaseURL: false)!
@@ -93,7 +94,7 @@ struct APIClient: Sendable {
         var request = URLRequest(url: components.url!)
         request.httpMethod = method
         request.httpBody = body
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         request.setValue(ClientIdentity.current, forHTTPHeaderField: ClientIdentity.headerName)
         if let token {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -120,6 +121,10 @@ struct APIClient: Sendable {
             body = try JSONSerialization.data(withJSONObject: cleaned)
         }
         let urlRequest = try request(method, path, query: query, body: body)
+        return try await perform(urlRequest)
+    }
+
+    private func perform(_ urlRequest: URLRequest) async throws -> Data {
         let data: Data
         let response: URLResponse
         do {
@@ -481,6 +486,18 @@ extension APIClient {
     /// 409 when a meal still uses the recipe — the detail names the way out.
     func deleteRecipe(id: UUID) async throws {
         try await raw("DELETE", "/recipes/\(id.uuidString.lowercased())")
+    }
+
+    func uploadRecipePhoto(id: UUID, jpeg: Data) async throws -> Recipe {
+        let request = try request(
+            "PUT", "/recipes/\(id.uuidString.lowercased())/photo", body: jpeg, contentType: "image/jpeg"
+        )
+        let data = try await perform(request)
+        return try Self.decoder().decode(Recipe.self, from: data)
+    }
+
+    func removeRecipePhoto(id: UUID) async throws -> Recipe {
+        try await send("DELETE", "/recipes/\(id.uuidString.lowercased())/photo", as: Recipe.self)
     }
 
     func ingest(url: String) async throws -> IngestResponse {

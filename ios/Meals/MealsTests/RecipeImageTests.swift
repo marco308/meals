@@ -1,3 +1,5 @@
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import Meals
 
@@ -31,5 +33,62 @@ final class RecipeImageTests: XCTestCase {
         for raw in ["javascript:alert(1)", "myapp://open", "file:///etc/passwd", "not a url", ""] {
             XCTAssertNil(WebURL.parse(raw), "\(raw) should not be a link")
         }
+    }
+
+    func testPhotoIncorporatesOrientationAndHonorsUploadLimits() throws {
+        let displayP3 = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 2_400, height: 1_200, bitsPerComponent: 8, bytesPerRow: 0,
+            space: displayP3, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        let input = NSMutableData()
+        let destination = try XCTUnwrap(
+            CGImageDestinationCreateWithData(input, UTType.jpeg.identifier as CFString, 1, nil)
+        )
+        CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), [
+            kCGImagePropertyOrientation: 6
+        ] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+
+        let upright = try RecipePhoto.open(input as Data)
+        XCTAssertEqual(upright.width, 1_200)
+        XCTAssertEqual(upright.height, 2_400)
+
+        let jpeg = try RecipePhoto.jpeg(upright, maxBytes: 1_048_576)
+        let saved = try RecipePhoto.open(jpeg)
+        XCTAssertEqual(saved.width, 800)
+        XCTAssertEqual(saved.height, 1_600)
+        XCTAssertEqual(saved.colorSpace?.name, displayP3.name)
+
+        let tightLimit = 3_000
+        let reduced = try RecipePhoto.jpeg(upright, maxBytes: tightLimit)
+        XCTAssertLessThanOrEqual(reduced.count, tightLimit)
+        XCTAssertLessThan(try RecipePhoto.open(reduced).height, 1_600)
+    }
+
+    func testFreeformCropMovesOnlyTheDraggedEdgesAndStaysInsidePhoto() {
+        let bounds = CGRect(x: 0, y: 0, width: 1_200, height: 800)
+        let crop = RecipePhotoCrop.resize(
+            bounds, corner: .topLeft, by: CGSize(width: 200, height: 50),
+            inside: bounds, square: false, minimum: 40
+        )
+        XCTAssertEqual(crop, CGRect(x: 200, y: 50, width: 1_000, height: 750))
+        let moved = RecipePhotoCrop.move(crop, by: CGSize(width: -500, height: -500), inside: bounds)
+        XCTAssertEqual(moved, CGRect(x: 0, y: 0, width: 1_000, height: 750))
+    }
+
+    func testSquareCropStaysSquareDuringResizeAndPixelRounding() {
+        let bounds = CGRect(x: 0, y: 0, width: 1_201, height: 800)
+        let frame = RecipePhotoCrop.centeredSquare(inside: bounds)
+        XCTAssertEqual(frame, CGRect(x: 200.5, y: 0, width: 800, height: 800))
+        let crop = RecipePhotoCrop.resize(
+            frame, corner: .bottomRight, by: CGSize(width: -230, height: -60),
+            inside: bounds, square: true, minimum: 40
+        )
+        XCTAssertEqual(crop.origin, frame.origin)
+        XCTAssertLessThan(crop.width, frame.width)
+        let pixels = RecipePhotoCrop.pixelRect(crop, square: true)
+        XCTAssertEqual(pixels.width, pixels.height)
+        XCTAssertTrue(bounds.contains(pixels))
     }
 }

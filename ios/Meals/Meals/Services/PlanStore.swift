@@ -359,10 +359,26 @@ final class RecipeStore {
             tags: tags,
             ingredients: ingredients
         )
-        details[id] = updated
+        await cacheUpdate(updated)
+        return updated
+    }
+
+    func uploadPhoto(id: UUID, jpeg: Data) async throws -> Recipe {
+        let updated = try await api().uploadRecipePhoto(id: id, jpeg: jpeg)
+        await cacheUpdate(updated)
+        return updated
+    }
+
+    func removePhoto(id: UUID) async throws -> Recipe {
+        let updated = try await api().removeRecipePhoto(id: id)
+        await cacheUpdate(updated)
+        return updated
+    }
+
+    private func cacheUpdate(_ updated: Recipe) async {
+        details[updated.id] = updated
         detailCache.save(details)
         await refresh()
-        return updated
     }
 
     func clearCache() {
