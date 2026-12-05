@@ -1,5 +1,8 @@
 import SwiftUI
 
+/// Lets the cook frame a photo before it becomes the recipe's single cover
+/// (Q32). The crop stays in upright image pixels so the saved selection
+/// matches the preview at any display size.
 struct RecipePhotoCropView: View {
     @Environment(\.dismiss) private var dismiss
     let image: CGImage

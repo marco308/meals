@@ -3,6 +3,9 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+/// Prepares a selected recipe cover for upload (Q32). The server strips the
+/// orientation tag, so decoding applies it to the pixels. Redrawing sizes
+/// those upright pixels for a fresh JPEG that fits the server's byte limit.
 enum RecipePhoto {
     enum Failure: LocalizedError {
         case unreadable, tooLarge
