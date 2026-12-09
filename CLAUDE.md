@@ -198,8 +198,11 @@ instrumentation a new feature usually needs.
   `deps.signed_in_recently` (a session under ten minutes old, which only a
   fresh trip can mint for one), and a reset code still sets a password. The
   OAuth consent page offers the provider too, and the return still has to be
-  approved on a page carrying the handoff. Each rule has a test in
-  `test_oidc.py`.
+  approved on a page carrying the handoff. The iPhone app (#286) can't carry
+  that cookie out of its `ASWebAuthenticationSession`, so its trips are bound
+  by the hash of an app-held secret instead and return to a fixed
+  `yamp://sso/<handoff>` chosen by `client`, never a caller-supplied URL. Each
+  rule has a test in `test_oidc.py`.
 - **Tests run with SQLite foreign keys ON** (`enforce_sqlite_foreign_keys`).
   SQLite ships with them off, which silently turned every `ondelete` into
   decoration while production enforced them. Don't build a test engine without it.

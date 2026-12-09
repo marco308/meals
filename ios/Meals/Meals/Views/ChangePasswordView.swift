@@ -26,9 +26,13 @@ struct ChangePasswordView: View {
         return nil
     }
 
+    /// An account made through the identity provider has none yet (Q33): it
+    /// sets a first one, confirmed by signing in there again.
+    private var settingFirst: Bool { !(session.user?.confirmsWithPassword ?? true) }
+
     private var canSubmit: Bool {
         !isSaving
-            && !currentPassword.isEmpty
+            && (settingFirst || !currentPassword.isEmpty)
             && newPassword.count >= Self.minimumLength
             && confirmPassword == newPassword
     }
@@ -37,14 +41,21 @@ struct ChangePasswordView: View {
         NavigationStack {
             Form {
                 Section {
-                    SecureField("Current password", text: $currentPassword)
-                        .textContentType(.password)
+                    if !settingFirst {
+                        SecureField("Current password", text: $currentPassword)
+                            .textContentType(.password)
+                    }
                     SecureField("New password", text: $newPassword)
                         .textContentType(.newPassword)
                     SecureField("Confirm new password", text: $confirmPassword)
                         .textContentType(.newPassword)
                 } footer: {
-                    Text("At least \(Self.minimumLength) characters. Your other devices will be signed out.")
+                    Text(
+                        settingFirst
+                            ? "At least \(Self.minimumLength) characters. You'll confirm by signing in at "
+                                + "\(session.identityProvider ?? "your sign-in provider") again, and can then sign in either way."
+                            : "At least \(Self.minimumLength) characters. Your other devices will be signed out."
+                    )
                 }
 
                 if let message = validationMessage ?? errorMessage {
@@ -60,20 +71,20 @@ struct ChangePasswordView: View {
                         if isSaving {
                             ProgressView().frame(maxWidth: .infinity)
                         } else {
-                            Text("Change password").frame(maxWidth: .infinity).fontWeight(.semibold)
+                            Text(settingFirst ? "Set password" : "Change password").frame(maxWidth: .infinity).fontWeight(.semibold)
                         }
                     }
                     .disabled(!canSubmit)
                 }
             }
-            .navigationTitle("Change password")
+            .navigationTitle(settingFirst ? "Set a password" : "Change password")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
             }
-            .alert("Password changed", isPresented: $didSucceed) {
+            .alert(settingFirst ? "Password set" : "Password changed", isPresented: $didSucceed) {
                 Button("Done") { dismiss() }
             } message: {
                 Text("You're still signed in here. Any other device will need the new password.")
@@ -87,7 +98,12 @@ struct ChangePasswordView: View {
         Task {
             defer { isSaving = false }
             do {
-                try await session.changePassword(current: currentPassword, new: newPassword)
+                if settingFirst {
+                    try await session.reauthenticateWithProvider()
+                    try await session.changePassword(current: nil, new: newPassword)
+                } else {
+                    try await session.changePassword(current: currentPassword, new: newPassword)
+                }
                 currentPassword = ""
                 newPassword = ""
                 confirmPassword = ""

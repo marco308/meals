@@ -7,7 +7,9 @@ import SwiftUI
 ///
 /// Two guards before the button does anything: the current password, and typing
 /// DELETE. That's deliberately more friction than changing a password — there is
-/// no undo and no grace period on the server side.
+/// no undo and no grace period on the server side. An account made through the
+/// server's identity provider has no password, so it signs in there again
+/// instead (Q33, #286): the fresh session that comes back is what confirms.
 struct DeleteAccountView: View {
     @Environment(Session.self) private var session
     @Environment(\.dismiss) private var dismiss
@@ -19,8 +21,11 @@ struct DeleteAccountView: View {
 
     private static let phrase = "DELETE"
 
+    private var usesPassword: Bool { session.user?.confirmsWithPassword ?? true }
+
     private var canSubmit: Bool {
-        !isDeleting && !password.isEmpty && confirmation.trimmingCharacters(in: .whitespaces) == Self.phrase
+        !isDeleting && (!usesPassword || !password.isEmpty)
+            && confirmation.trimmingCharacters(in: .whitespaces) == Self.phrase
     }
 
     var body: some View {
@@ -38,11 +43,20 @@ struct DeleteAccountView: View {
                 }
 
                 Section {
-                    SecureField("Current password", text: $password)
-                        .textContentType(.password)
+                    if usesPassword {
+                        SecureField("Current password", text: $password)
+                            .textContentType(.password)
+                    }
                     TextField("Type \(Self.phrase) to confirm", text: $confirmation)
                         .textInputAutocapitalization(.characters)
                         .autocorrectionDisabled()
+                } footer: {
+                    if !usesPassword {
+                        Text(
+                            "Your account has no password, so you'll confirm by signing in at "
+                                + "\(session.identityProvider ?? "your sign-in provider") again."
+                        )
+                    }
                 }
 
                 if let errorMessage {
@@ -85,7 +99,12 @@ struct DeleteAccountView: View {
                 // never be sent now) and logs out, which swaps the root view
                 // back to the login screen underneath this sheet. On failure
                 // nothing is touched.
-                try await session.deleteAccount(password: password)
+                if usesPassword {
+                    try await session.deleteAccount(password: password)
+                } else {
+                    try await session.reauthenticateWithProvider()
+                    try await session.deleteAccount(password: nil)
+                }
                 dismiss()
             } catch {
                 errorMessage = error.localizedDescription

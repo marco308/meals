@@ -49,7 +49,10 @@ struct SettingsView: View {
             Button {
                 showChangePassword = true
             } label: {
-                Label("Change password…", systemImage: "key")
+                Label(
+                    session.user?.confirmsWithPassword == false ? "Set a password…" : "Change password…",
+                    systemImage: "key"
+                )
             }
         }
     }

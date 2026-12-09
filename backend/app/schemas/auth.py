@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
@@ -268,7 +268,35 @@ class InviteRedeemIn(BaseModel):
 # ------------------------------------------------------------ OpenID Connect
 
 
-class OidcStartIn(BaseModel):
+class OidcAppBinding(BaseModel):
+    """How a native app starts a trip (#286). A browser is bound to its trip by
+    a cookie; an app can't be, since the provider's page runs in a browser the
+    app doesn't share cookies with. So the app makes a secret, sends its SHA-256
+    here, and shows the secret itself to `POST /auth/oidc/complete`: only the
+    app that started a trip can finish it. Leave both out from a browser."""
+
+    client: Literal["ios"] | None = Field(
+        default=None,
+        description='"ios" from the iPhone app: the provider sends it back to yamp://sso/<handoff> instead of the web app.',
+    )
+    app_verifier_hash: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+        description="Lowercase hex SHA-256 of a secret the app keeps until POST /auth/oidc/complete. Needed with client.",
+    )
+
+    @model_validator(mode="after")
+    def _both_or_neither(self) -> "OidcAppBinding":
+        if (self.client is None) != (self.app_verifier_hash is None):
+            raise ValueError("send client and app_verifier_hash together, or neither (a browser sends neither)")
+        return self
+
+
+class OidcAppIn(OidcAppBinding):
+    """The body `POST /auth/oidc/reauth` and `POST /auth/oidc/link` take from an app."""
+
+
+class OidcStartIn(OidcAppBinding):
     """Where a sign-in through the identity provider starts (Q33). Both fields
     only matter if this turns out to be somebody's first visit, and mean what
     they mean on `POST /auth/register`."""
@@ -292,6 +320,12 @@ class OidcRedirectOut(BaseModel):
 
 class OidcCompleteIn(BaseModel):
     handoff: str = Field(min_length=1, max_length=128, description="What the callback put after #/sso/.")
+    app_verifier: str | None = Field(
+        default=None,
+        min_length=32,
+        max_length=128,
+        description="The secret whose hash an app sent when it started the trip. A browser sends none.",
+    )
 
 
 class OidcCompleteOut(BaseModel):

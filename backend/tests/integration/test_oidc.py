@@ -716,3 +716,117 @@ class TestConnectingAnAssistant:
         assert page.status_code == 400
         assert "Sign up in the app first" in page.text
         assert await count(engine, User) == 0
+
+
+# ------------------------------------------------------------ the iPhone app
+
+
+def app_binding() -> tuple[str, dict]:
+    """What the app keeps, and what it sends at the start (#286)."""
+    secret = uuid.uuid4().hex + uuid.uuid4().hex
+    return secret, {"client": "ios", "app_verifier_hash": hashlib.sha256(secret.encode()).hexdigest()}
+
+
+async def app_trip(client, provider, *, start="/auth/oidc/start", body=None, sub="alice", **claims):
+    """The app's trip: no cookie comes back from the provider's browser, the
+    callback sends it to yamp://sso/, and the app finishes with its secret.
+    Returns (the handoff, the secret)."""
+    secret, binding = app_binding()
+    started = await client.post(start, json={**(body or {}), **binding})
+    assert started.status_code == 200, started.text
+    assert "yamp_oidc" not in started.cookies
+    client.cookies.clear()  # ASWebAuthenticationSession shares none with URLSession
+    code, state = provider.approve(started.json()["authorization_url"], sub=sub, **claims)
+    back = await client.get("/auth/oidc/callback", params={"code": code, "state": state})
+    assert back.status_code == 303, back.text
+    location = back.headers["location"]
+    assert location.startswith("yamp://sso/"), location
+    return location.removeprefix("yamp://sso/"), secret
+
+
+class TestTheIPhoneApp:
+    async def test_signs_in_with_its_secret_and_no_cookie(self, client, provider, engine):
+        handoff, secret = await app_trip(client, provider, body={"household_name": "Phone Home"})
+        response = await client.post("/auth/oidc/complete", json={"handoff": handoff, "app_verifier": secret})
+        assert response.status_code == 200, response.text
+        out = response.json()
+        assert out["intent"] == "signin"
+        assert out["user"]["household_name"] == "Phone Home"
+        bearer(client, out["token"])
+        assert (await client.get("/auth/me")).status_code == 200
+        async with async_sessionmaker(engine)() as db:
+            assert (await db.execute(select(AuthToken))).scalar_one().kind == "session"
+
+    async def test_without_the_secret_nothing_finishes(self, client, provider):
+        """The login-CSRF guard a cookie is for a browser: somebody who walks a
+        victim's phone through their own trip has no way to hand it the secret."""
+        handoff, secret = await app_trip(client, provider)
+        missing = await client.post("/auth/oidc/complete", json={"handoff": handoff})
+        assert missing.status_code == 400
+        assert "start it again in the app" in missing.json()["detail"]
+        wrong = await client.post("/auth/oidc/complete", json={"handoff": handoff, "app_verifier": "x" * 64})
+        assert wrong.status_code == 400
+        right = await client.post("/auth/oidc/complete", json={"handoff": handoff, "app_verifier": secret})
+        assert right.status_code == 200  # the failed tries didn't spend it
+        again = await client.post("/auth/oidc/complete", json={"handoff": handoff, "app_verifier": secret})
+        assert again.status_code == 400  # but one success does
+
+    async def test_a_cookie_does_not_stand_in_for_the_secret(self, client, provider):
+        """A browser trip's cookie, left in the jar, finishes nothing an app started."""
+        await client.post("/auth/oidc/start", json={})  # sets yamp_oidc
+        cookie = client.cookies.get("yamp_oidc")
+        handoff, _ = await app_trip(client, provider)
+        client.cookies.set("yamp_oidc", cookie)
+        response = await client.post("/auth/oidc/complete", json={"handoff": handoff})
+        assert response.status_code == 400
+
+    async def test_a_browser_trip_still_needs_its_cookie(self, client, provider):
+        """A secret is no substitute for the cookie on a trip a browser started."""
+        started = await client.post("/auth/oidc/start", json={})
+        code, state = provider.approve(started.json()["authorization_url"])
+        back = await client.get("/auth/oidc/callback", params={"code": code, "state": state})
+        handoff = back.headers["location"].removeprefix("/app/#/sso/")
+        client.cookies.clear()
+        response = await client.post("/auth/oidc/complete", json={"handoff": handoff, "app_verifier": "x" * 64})
+        assert response.status_code == 400
+
+    async def test_client_and_hash_come_together_and_the_return_is_not_the_callers(self, client, provider):
+        _, binding = app_binding()
+        alone = await client.post("/auth/oidc/start", json={"client": "ios"})
+        assert alone.status_code == 422
+        hash_only = await client.post("/auth/oidc/start", json={"app_verifier_hash": binding["app_verifier_hash"]})
+        assert hash_only.status_code == 422
+        elsewhere = await client.post("/auth/oidc/start", json={**binding, "client": "https://evil.example"})
+        assert elsewhere.status_code == 422
+        assert provider.pending == {}
+
+    async def test_a_refusal_comes_back_to_the_app_too(self, client, provider):
+        """An address that already has an account is refused, and the app reads
+        the sentence from the complete, like the web app does."""
+        await register(client, email="alice@example.com")
+        client.headers.pop("Authorization", None)
+        handoff, secret = await app_trip(client, provider)
+        response = await client.post("/auth/oidc/complete", json={"handoff": handoff, "app_verifier": secret})
+        assert response.status_code == 409
+        assert "link Authentik under Settings" in response.json()["detail"]
+
+    async def test_cancelling_at_the_provider_returns_to_the_app(self, client, provider):
+        _, binding = app_binding()
+        started = await client.post("/auth/oidc/start", json=binding)
+        _, state = provider.approve(started.json()["authorization_url"])
+        back = await client.get("/auth/oidc/callback", params={"error": "access_denied", "state": state})
+        assert back.headers["location"].startswith("yamp://sso/")
+
+    async def test_reauth_from_the_app_confirms_a_passwordless_deletion(self, client, provider):
+        """Guideline 5.1.1(v): an account made through the provider must be
+        deletable in the app, and only a fresh trip can confirm that."""
+        handoff, secret = await app_trip(client, provider)
+        signed_in = await client.post("/auth/oidc/complete", json={"handoff": handoff, "app_verifier": secret})
+        bearer(client, signed_in.json()["token"])
+        handoff, secret = await app_trip(client, provider, start="/auth/oidc/reauth")
+        fresh = await client.post("/auth/oidc/complete", json={"handoff": handoff, "app_verifier": secret})
+        assert fresh.status_code == 200, fresh.text
+        assert fresh.json()["intent"] == "reauth"
+        bearer(client, fresh.json()["token"])
+        deleted = await client.request("DELETE", "/auth/me", json={})
+        assert deleted.status_code == 200, deleted.text

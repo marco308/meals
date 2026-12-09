@@ -178,7 +178,7 @@ live **before** you submit — Apple opens them. They come from `PRIVACY.md` and
 | Copyright | `2026 Marcus Williams` | |
 | Content rights | Does not contain, show, or access third-party content | Recipe pages the *user* imports are their own doing, on their own server. |
 | Export compliance | Nothing to answer | `ITSAppUsesNonExemptEncryption: false` is already in the Info.plist, so the question is skipped. HTTPS-only use is exempt anyway. |
-| Sign in with Apple | Not required | Only offered when an app offers a *third-party* login. This one has email and password against your own server, and no social login at all. |
+| Sign in with Apple | Not required | Guideline 4.8 asks for it only beside a *third-party or social* login. This app signs in with email and password against your own server, and since build 37 also offers "Continue with <name>" where that server's operator has connected their own identity provider (decision Q33): the operator's account system, not a social one, shown only on servers that configure it, with email and password always beside it. If review asks, say exactly that. |
 | Release | Manually release this version | A first submission approved at 3am shouldn't go live before you've looked at it. |
 
 ## What's New — for version 1.0

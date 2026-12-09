@@ -18,6 +18,16 @@ struct UserProfile: Codable, Equatable, Sendable {
     /// reason as the two above — a server from before Q23 doesn't send it, and
     /// a build must not decode-fail against one.
     let householdLeadUserId: UUID?
+    /// False for an account made through the server's identity provider (Q33)
+    /// that has never set a password. Such an account confirms what a password
+    /// would (deleting it, setting a first password, leaving a household that
+    /// would go with it) by signing in there again instead. nil from a server
+    /// older than that, where every account has a password.
+    var hasPassword: Bool? = nil
+
+    /// Whether this account confirms things with a password (true when the
+    /// server didn't say: those servers have no other way).
+    var confirmsWithPassword: Bool { hasPassword ?? true }
 
     /// Whether to offer this account the things only a lead can do.
     ///
@@ -179,6 +189,27 @@ struct ClientConfig: Codable, Equatable, Sendable {
     let passwordResetEnabled: Bool?
     var recipePhotoUploads: Bool? = nil
     var recipePhotoMaxBytes: Int? = nil
+    /// Whether the server signs people in through an identity provider (Q33,
+    /// #286), and what to call it on the button ("Continue with …"). Absent on
+    /// older servers, which offer nothing of the kind.
+    var oidcEnabled: Bool? = nil
+    var oidcProviderName: String? = nil
+}
+
+/// Where to send the person to sign in at the identity provider
+/// (`POST /auth/oidc/start` and `/auth/oidc/reauth`).
+struct OidcRedirect: Codable, Sendable {
+    let authorizationUrl: String
+}
+
+/// What a trip to the identity provider earned (`POST /auth/oidc/complete`).
+/// A token for a sign-in or a re-authentication; none for a link.
+struct OidcCompletion: Codable, Sendable {
+    let intent: String
+    let token: String?
+    let user: UserProfile
+    /// Anything worth saying beside the success, as a sentence.
+    let detail: String?
 }
 
 struct RecipeSummary: Codable, Identifiable, Equatable, Sendable {

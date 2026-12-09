@@ -706,6 +706,17 @@ it is the authorization server. Decisions:
   back, so the return lands on a page naming who signed in that still has to
   be approved, with the trip's handoff in the form: the CSRF protection the
   password gave the original form. Nobody is signed up from that page.
-- **iOS is a follow-up.** It wants `ASWebAuthenticationSession` and a build;
-  until then it never reads the new flags, and an account made through the
-  provider can still use the app by setting a password.
+- **iOS makes the same trip, bound by a secret instead of a cookie** (#286,
+  build 37). The provider's page runs in an `ASWebAuthenticationSession`,
+  which shares no cookies with the app's `URLSession`, so `POST
+  /auth/oidc/start` (and `/reauth`, `/link`) takes `client: "ios"` with the
+  SHA-256 of a secret the app keeps, and `POST /auth/oidc/complete` wants the
+  secret itself: only the app that started a trip can finish it. Those trips
+  return to `yamp://sso/<handoff>`, fixed by `client` and never a URL the
+  caller sends, which would make the server an open redirector. The scheme is
+  deliberately not registered in Info.plist, so only the waiting session can
+  catch it. A passwordless account deletes itself, sets a first password and
+  leaves a household behind it through `reauth`, which is what guideline
+  5.1.1(v) needs. Guideline 4.8 doesn't ask for Sign in with Apple here: the
+  provider is the server operator's own account system, not a social login,
+  and the button exists only where that operator configured one.
