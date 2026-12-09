@@ -251,7 +251,9 @@ extension APIClient {
     }
 
     /// Returns a fresh session token: the server revokes every existing one.
-    func changePassword(currentPassword: String, newPassword: String) async throws -> AuthResponse {
+    /// `currentPassword` nil sets a first password for an account made through
+    /// the identity provider, which needs a session minutes old instead.
+    func changePassword(currentPassword: String?, newPassword: String) async throws -> AuthResponse {
         try await send(
             "POST", "/auth/password",
             json: ["current_password": currentPassword, "new_password": newPassword],
@@ -290,8 +292,49 @@ extension APIClient {
     /// whether the household's shared data went too, which it does when this
     /// was the last member.
     @discardableResult
-    func deleteAccount(password: String) async throws -> AccountDeleted {
+    /// `password` nil for an account with none, which confirms with a fresh
+    /// sign-in at the identity provider instead (the session must be minutes old).
+    func deleteAccount(password: String?) async throws -> AccountDeleted {
         try await send("DELETE", "/auth/me", json: ["password": password], as: AccountDeleted.self)
+    }
+
+    // MARK: - Signing in through the identity provider (Q33, #286)
+
+    /// Start a sign-in (or a first sign-up) at the identity provider. The app
+    /// binds the trip with a secret only it holds: this sends its hash, and
+    /// `oidcComplete` the secret. The invite code and household name mean what
+    /// they mean to `register`, and only count for somebody's first visit.
+    func oidcStart(verifierHash: String, inviteCode: String?, householdName: String?) async throws -> OidcRedirect {
+        let code = inviteCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = householdName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await send(
+            "POST",
+            "/auth/oidc/start",
+            json: [
+                "client": "ios",
+                "app_verifier_hash": verifierHash,
+                "invite_code": code?.isEmpty == false ? code : nil,
+                "household_name": name?.isEmpty == false ? name : nil,
+            ],
+            as: OidcRedirect.self
+        )
+    }
+
+    /// Sign in at the provider again, so the session that comes back can
+    /// confirm what a password would.
+    func oidcReauth(verifierHash: String) async throws -> OidcRedirect {
+        try await send(
+            "POST", "/auth/oidc/reauth", json: ["client": "ios", "app_verifier_hash": verifierHash],
+            as: OidcRedirect.self
+        )
+    }
+
+    /// Trade what the provider's return carried for the outcome.
+    func oidcComplete(handoff: String, verifier: String) async throws -> OidcCompletion {
+        try await send(
+            "POST", "/auth/oidc/complete", json: ["handoff": handoff, "app_verifier": verifier],
+            as: OidcCompletion.self
+        )
     }
 
     /// The household and everyone in it. Readable by any member — who else is

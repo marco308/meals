@@ -11,6 +11,7 @@ struct LoginView: View {
     @State private var isRegistering = false
     @State private var showForgotPassword = false
     @State private var isWorking = false
+    @State private var isSigningInElsewhere = false
     @State private var errorMessage: String?
 
     var body: some View {
@@ -80,9 +81,37 @@ struct LoginView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-                    .disabled(isWorking || email.isEmpty || password.isEmpty || (isRegistering && displayName.isEmpty))
+                    .disabled(isWorking || isSigningInElsewhere || email.isEmpty || password.isEmpty || (isRegistering && displayName.isEmpty))
                     .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
                     .listRowBackground(Color.clear)
+                }
+
+                // Only where the server has an identity provider (Q33, #286).
+                // In Register it carries the invite code or household name
+                // above, which count if this turns out to be a first visit.
+                if let provider = session.identityProvider {
+                    Section {
+                        Button(action: continueWithProvider) {
+                            if isSigningInElsewhere {
+                                ProgressView().frame(maxWidth: .infinity)
+                            } else {
+                                Text("Continue with \(provider)")
+                                    .frame(maxWidth: .infinity)
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                        .disabled(isWorking || isSigningInElsewhere)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                        .listRowBackground(Color.clear)
+                    } footer: {
+                        Text(
+                            isRegistering
+                                ? "No password needed: your account is made from your \(provider) sign-in."
+                                : "Sign in with your \(provider) account instead of a password."
+                        )
+                    }
                 }
 
                 Section {
@@ -143,6 +172,24 @@ struct LoginView: View {
             }
             .navigationTitle("Meals")
             .sheet(isPresented: $showForgotPassword) { ForgotPasswordView(initialEmail: email) }
+        }
+    }
+
+    private func continueWithProvider() {
+        isSigningInElsewhere = true
+        errorMessage = nil
+        Task {
+            defer { isSigningInElsewhere = false }
+            do {
+                try await session.signInWithProvider(
+                    inviteCode: isRegistering ? inviteCode : nil,
+                    householdName: isRegistering ? householdName : nil
+                )
+            } catch SingleSignOn.Failure.cancelled {
+                // Closing the sheet is an answer, not an error.
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 

@@ -40,6 +40,7 @@ final class Session {
             upgrade = .ok
             canResetPassword = true
             recipePhotoMaxBytes = nil
+            identityProvider = nil
             // So does a token: it counts only while the field points at the
             // server that issued it.
             publishAccountState()
@@ -98,6 +99,11 @@ final class Session {
     private(set) var canResetPassword = true
     /// A byte limit is available only on a server that accepts new uploads.
     private(set) var recipePhotoMaxBytes: Int?
+    /// What to call the server's identity provider on a "Continue with …"
+    /// button, or nil where it has none (Q33). Unlike the reset button this
+    /// is pessimistic: a sign-in button that can't work is worse than one that
+    /// appears a moment late.
+    private(set) var identityProvider: String?
 
     /// Told, synchronously, whenever who is signed in (or into which household)
     /// changes. The shopping list's cache and queue follow it
@@ -183,6 +189,42 @@ final class Session {
         apply(auth, from: client)
     }
 
+    /// Sign in through the server's identity provider (Q33, #286), or make an
+    /// account there on a first visit, the way `register` would: in the
+    /// household `inviteCode` belongs to, or a new one called `householdName`.
+    func signInWithProvider(inviteCode: String? = nil, householdName: String? = nil) async throws {
+        let client = api
+        let binding = SingleSignOn.Binding.make()
+        let start = try await client.oidcStart(
+            verifierHash: binding.hash, inviteCode: inviteCode, householdName: householdName
+        )
+        let completion = try await trip(start, binding: binding, client: client)
+        guard let token = completion.token else { throw SingleSignOn.Failure.unreadableReturn }
+        apply(AuthResponse(token: token, user: completion.user), from: client)
+    }
+
+    /// Sign in at the identity provider again, for an account with no
+    /// password: the fresh session that comes back is what confirms deleting
+    /// the account, setting a first password, or leaving a household that would
+    /// go with it, for the next few minutes.
+    func reauthenticateWithProvider() async throws {
+        let client = api
+        let token = self.token
+        let binding = SingleSignOn.Binding.make()
+        let start = try await client.oidcReauth(verifierHash: binding.hash)
+        let completion = try await trip(start, binding: binding, client: client)
+        guard let fresh = completion.token, self.token == token else { throw SingleSignOn.Failure.unreadableReturn }
+        apply(AuthResponse(token: fresh, user: completion.user), from: client)
+    }
+
+    private func trip(_ start: OidcRedirect, binding: SingleSignOn.Binding, client: APIClient) async throws
+        -> OidcCompletion
+    {
+        guard let url = URL(string: start.authorizationUrl) else { throw SingleSignOn.Failure.unreadableReturn }
+        let handoff = try await SingleSignOn.run(url)
+        return try await client.oidcComplete(handoff: handoff, verifier: binding.verifier)
+    }
+
     /// Move this account into another household with an invite code (Q23). The
     /// token is unchanged, only which household it reads, so everything cached
     /// for the household we just left goes (`onAccountChange`). `password` is
@@ -214,7 +256,7 @@ final class Session {
     /// Changing the password revokes every session token server-side, so the
     /// fresh one that comes back replaces what's in the keychain — this device
     /// stays logged in, others have to sign in again.
-    func changePassword(current: String, new: String) async throws {
+    func changePassword(current: String?, new: String) async throws {
         let client = api
         let auth = try await client.changePassword(currentPassword: current, newPassword: new)
         apply(auth, from: client)
@@ -236,7 +278,7 @@ final class Session {
     /// on this phone goes with it (`onAccountDeleted`), and only once the
     /// server has confirmed: a wrong password must not cost the offline queue.
     @discardableResult
-    func deleteAccount(password: String) async throws -> AccountDeleted {
+    func deleteAccount(password: String?) async throws -> AccountDeleted {
         let result = try await api.deleteAccount(password: password)
         onAccountDeleted?(accountState.owner)
         logOut()
@@ -276,6 +318,7 @@ final class Session {
         // do send reset codes — so only an explicit false takes the button away.
         canResetPassword = config.passwordResetEnabled ?? true
         recipePhotoMaxBytes = config.recipePhotoUploads == true ? config.recipePhotoMaxBytes : nil
+        identityProvider = config.oidcEnabled == true ? (config.oidcProviderName ?? "single sign-on") : nil
     }
 
     func dismissUpgradeNudge() {

@@ -337,6 +337,11 @@ private struct JoinHouseholdSheet: View {
     @State private var isWorking = false
     @State private var errorMessage: String?
     @State private var confirmAbandon: String?
+    @State private var reauthenticated = false
+
+    /// An account made through the identity provider has no password, and
+    /// confirms by signing in there again instead (Q33, #286).
+    private var usesPassword: Bool { session.user?.confirmsWithPassword ?? true }
 
     var body: some View {
         NavigationStack {
@@ -353,7 +358,7 @@ private struct JoinHouseholdSheet: View {
                             + "only member, in which case they go with you."
                     )
                 }
-                if needsPassword {
+                if needsPassword && usesPassword {
                     Section {
                         SecureField("Your password", text: $password)
                             .textContentType(.password)
@@ -362,6 +367,15 @@ private struct JoinHouseholdSheet: View {
                             "You're the only member of “\(currentName)”, so it goes when you do. Type "
                                 + "your password to confirm."
                         )
+                    }
+                }
+                if needsPassword && !usesPassword {
+                    Section {
+                        Text(
+                            "You're the only member of “\(currentName)”, so it goes when you do. You'll "
+                                + "confirm by signing in at \(session.identityProvider ?? "your sign-in provider") again."
+                        )
+                        .font(.callout)
                     }
                 }
                 if let errorMessage {
@@ -378,7 +392,7 @@ private struct JoinHouseholdSheet: View {
                     Button("Join") { join(force: false) }
                         .disabled(
                             isWorking || code.trimmingCharacters(in: .whitespaces).isEmpty
-                                || (needsPassword && password.isEmpty)
+                                || (needsPassword && usesPassword && password.isEmpty)
                         )
                 }
             }
@@ -401,12 +415,18 @@ private struct JoinHouseholdSheet: View {
         Task {
             defer { isWorking = false }
             do {
+                // Once per sheet: the fresh session counts for a few minutes,
+                // which covers the "Join anyway" that may follow.
+                if needsPassword && !usesPassword && !reauthenticated {
+                    try await session.reauthenticateWithProvider()
+                    reauthenticated = true
+                }
                 // Everything cached for the household we left goes with it:
                 // the session tells the stores.
                 try await session.joinHousehold(
                     code: code.trimmingCharacters(in: .whitespaces),
                     force: force,
-                    password: needsPassword ? password : nil
+                    password: needsPassword && usesPassword ? password : nil
                 )
                 dismiss()
             } catch let APIError.server(status, detail) where status == 409 && detail.contains("force") {
