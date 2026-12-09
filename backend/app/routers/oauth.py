@@ -452,6 +452,7 @@ async def approve_via_provider(request: Request, db: DbSession) -> Response:
         url, browser = await oidc_router.start_flow(db, request, intent="connect", payload=kept)
     except HTTPException as exc:
         return _error_page(str(exc.detail).rstrip("."), status_code=exc.status_code)
+    assert browser is not None  # a browser trip: only an app's has no cookie
     response = RedirectResponse(url, status_code=303, headers=_NO_STORE)
     oidc_router.bind_browser(response, request, browser)
     return response

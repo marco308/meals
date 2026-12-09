@@ -30,6 +30,13 @@ behind a one-time handoff code. The browser lands on `/app/#/sso/<handoff>`,
 and the web app trades that with `POST /auth/oidc/complete` for the outcome:
 a session, or a sentence saying why not. No token ever travels in a URL.
 
+The iPhone app (#286) makes the same trip in an `ASWebAuthenticationSession`,
+whose browser shares no cookies with the app, so it binds the trip with a
+secret instead (`OidcAppBinding`): its hash goes out with the start, the secret
+itself comes back with the complete. Its trips return to `yamp://sso/<handoff>`,
+a fixed address chosen by `client`, never one the caller supplies, which would
+make this an open redirector.
+
 Off unless `OIDC_ISSUER` and `OIDC_CLIENT_ID` are set, and then every route
 here 404s exactly as if it did not exist.
 """
@@ -70,6 +77,8 @@ from app.routers.auth import (
 )
 from app.routers.skill import base_url
 from app.schemas.auth import (
+    OidcAppBinding,
+    OidcAppIn,
     OidcCompleteIn,
     OidcCompleteOut,
     OidcRedirectOut,
@@ -97,11 +106,17 @@ HANDOFF_TTL = timedelta(minutes=2)
 
 INTENTS = ("signin", "link", "reauth", "connect")
 
+#: Where each kind of app is sent back to, by `OidcFlow.client`. Fixed here:
+#: the caller only ever names a key.
+APP_RETURNS = {"ios": "yamp://sso/"}
+
 FLOW_EXPIRED = "that sign-in has expired or was already used, so nothing happened; start it again"
 OTHER_BROWSER = (
     "that sign-in was started in a different browser, or this one isn't keeping cookies for this site, so it "
     "can't finish here; start it again in the browser you want to be signed in on"
 )
+
+OTHER_APP = "that sign-in was started somewhere else, so it can't finish here; start it again in the app"
 
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache", "Referrer-Policy": "no-referrer"}
 
@@ -152,17 +167,22 @@ async def start_flow(
     household_name: str | None = None,
     payload: str | None = None,
     fresh_login: bool = False,
-) -> tuple[str, str]:
+    app: OidcAppBinding | None = None,
+) -> tuple[str, str | None]:
     """Write the flow and return (where to send the browser, the cookie value
-    to bind it with). Raises 503 if the provider can't be read, before
-    anything is written."""
+    to bind it with, or None for an app's trip, which its secret binds).
+    Raises 503 if the provider can't be read, before anything is written."""
     assert intent in INTENTS
+    client = app.client if app is not None else None
+    assert client is None or intent != "connect"
     try:
         found = await oidc.provider()
     except oidc.OidcError as exc:
         log_event("oidc.failed", reason=exc.reason, intent=intent, stage="discovery")
         raise HTTPException(status_code=503, detail=exc.message) from None
-    browser = browser_of(request) or secrets.token_urlsafe(32)
+    browser = None if client else (browser_of(request) or secrets.token_urlsafe(32))
+    binding = app.app_verifier_hash if client else hash_token(browser)
+    assert binding is not None
     state, nonce, verifier = oidc.new_secret(), oidc.new_secret(), oidc.new_secret()
     redirect_uri = base_url(request) + "/auth/oidc/callback"
     now = datetime.now(UTC)
@@ -172,7 +192,8 @@ async def start_flow(
     db.add(
         OidcFlow(
             state_hash=hash_token(state),
-            browser_hash=hash_token(browser),
+            browser_hash=binding,
+            client=client,
             intent=intent,
             nonce=nonce,
             code_verifier=verifier,
@@ -191,6 +212,12 @@ async def start_flow(
     return url, browser
 
 
+def _bind(response: Response, request: Request, browser: str | None) -> None:
+    if browser is not None:
+        bind_browser(response, request, browser)
+    response.headers.update(_NO_STORE)
+
+
 @router.post("/start", response_model=OidcRedirectOut)
 async def start(
     payload: OidcStartIn, request: Request, response: Response, db: DbSession, _: None = Depends(auth_rate_limit)
@@ -207,7 +234,8 @@ async def start(
     Settings, because an address alone proves nothing about who is asking.
 
     `GET /client-config` says whether this server offers it (`oidc_enabled`)
-    and what to call it (`oidc_provider_name`)."""
+    and what to call it (`oidc_provider_name`). An app sends `client` and
+    `app_verifier_hash` (see `OidcAppBinding`); a browser sends neither."""
     invite_hash = None
     if payload.invite_code:
         # Checked now so a mistyped code is said before the trip, not after.
@@ -219,9 +247,9 @@ async def start(
         intent="signin",
         invite_code_hash=invite_hash,
         household_name=None if invite_hash else payload.household_name,
+        app=payload,
     )
-    bind_browser(response, request, browser)
-    response.headers.update(_NO_STORE)
+    _bind(response, request, browser)
     return OidcRedirectOut(authorization_url=url)
 
 
@@ -245,7 +273,9 @@ async def link_status(user: CurrentUser, db: DbSession) -> OidcStatusOut:
 
 
 @router.post("/link", response_model=OidcRedirectOut)
-async def link(user: SessionUser, request: Request, response: Response, db: DbSession) -> OidcRedirectOut:
+async def link(
+    user: SessionUser, request: Request, response: Response, db: DbSession, payload: OidcAppIn | None = None
+) -> OidcRedirectOut:
     """Link the identity provider to the account you're signed in as, so you
     can sign in either way. Answers where to send the browser; it comes back to
     the web app, which finishes with `POST /auth/oidc/complete`.
@@ -257,9 +287,8 @@ async def link(user: SessionUser, request: Request, response: Response, db: DbSe
             status_code=409,
             detail=f"your account is already linked to {_name()}; to link a different account there, unlink this one first",
         )
-    url, browser = await start_flow(db, request, intent="link", user_id=user.id)
-    bind_browser(response, request, browser)
-    response.headers.update(_NO_STORE)
+    url, browser = await start_flow(db, request, intent="link", user_id=user.id, app=payload)
+    _bind(response, request, browser)
     return OidcRedirectOut(authorization_url=url)
 
 
@@ -287,7 +316,9 @@ async def unlink(user: SessionUser, db: DbSession) -> None:
 
 
 @router.post("/reauth", response_model=OidcRedirectOut)
-async def reauth(user: SessionUser, request: Request, response: Response, db: DbSession) -> OidcRedirectOut:
+async def reauth(
+    user: SessionUser, request: Request, response: Response, db: DbSession, payload: OidcAppIn | None = None
+) -> OidcRedirectOut:
     """Sign in at the identity provider again, to confirm something a password
     would: deleting your account, setting a first password, or leaving a
     household that would be deleted behind you. The provider is asked to make
@@ -298,9 +329,8 @@ async def reauth(user: SessionUser, request: Request, response: Response, db: Db
             status_code=409,
             detail=f"your account isn't linked to {_name()}, so confirm with your password instead",
         )
-    url, browser = await start_flow(db, request, intent="reauth", user_id=user.id, fresh_login=True)
-    bind_browser(response, request, browser)
-    response.headers.update(_NO_STORE)
+    url, browser = await start_flow(db, request, intent="reauth", user_id=user.id, fresh_login=True, app=payload)
+    _bind(response, request, browser)
     return OidcRedirectOut(authorization_url=url)
 
 
@@ -322,8 +352,9 @@ class _Trip:
     redirect_uri: str
 
 
-def _to_app(handoff: str) -> RedirectResponse:
-    return RedirectResponse(f"/app/#/sso/{handoff}", status_code=303, headers=_NO_STORE)
+def _to_app(handoff: str, client: str | None = None) -> RedirectResponse:
+    target = APP_RETURNS[client] if client else "/app/#/sso/"
+    return RedirectResponse(f"{target}{handoff}", status_code=303, headers=_NO_STORE)
 
 
 def _provider_refused(error: str, description: str | None) -> oidc.OidcError:
@@ -348,8 +379,11 @@ async def callback(request: Request, background: BackgroundTasks, db: DbSession)
     now = datetime.now(UTC)
     if flow is None or flow.handoff_hash is not None or as_aware(flow.expires_at) <= now:
         log_event("oidc.callback_refused", reason="unknown_state")
-        return _to_app("expired")
-    if not same_browser(request, flow):
+        return _to_app("expired", flow.client if flow is not None else None)
+    client = flow.client
+    # An app's trip has no cookie to check here: the app's own secret binds it,
+    # at the complete, and the handoff can only reach the app that waits for it.
+    if client is None and not same_browser(request, flow):
         # Somebody else's trip finishing in this browser is how a victim gets
         # signed in as the attacker. The flow is left alone: its own browser
         # may still bring it home.
@@ -377,7 +411,7 @@ async def callback(request: Request, background: BackgroundTasks, db: DbSession)
     )
     if claimed.rowcount != 1:
         await db.rollback()
-        return _to_app("expired")
+        return _to_app("expired", client)
     await db.commit()  # the connection goes back to the pool while the provider answers
 
     outcome: dict = {}
@@ -406,7 +440,7 @@ async def callback(request: Request, background: BackgroundTasks, db: DbSession)
     await db.commit()
     if trip.intent == "connect":
         return RedirectResponse(f"/oauth/authorize/sso?flow={handoff}", status_code=303, headers=_NO_STORE)
-    return _to_app(handoff)
+    return _to_app(handoff, client)
 
 
 async def _resolve(
@@ -581,7 +615,9 @@ async def complete(
 ) -> OidcCompleteOut:
     """Finish a trip to the identity provider: trade what the callback put in
     the web app's address (`#/sso/<handoff>`) for the outcome. Only in the
-    browser that started it, once, and within a couple of minutes.
+    browser that started it, once, and within a couple of minutes. An app
+    sends the handoff from `yamp://sso/<handoff>` with `app_verifier`, the
+    secret it hashed at the start, instead of a cookie.
 
     For a sign-in or a re-authentication the answer carries a new session token,
     like `POST /auth/login`; for a link it carries none, since the session that
@@ -600,8 +636,8 @@ async def complete(
         or (flow.result_user_id is None and flow.error is None)
     ):
         raise HTTPException(status_code=400, detail=FLOW_EXPIRED)
-    if not same_browser(request, flow):
-        raise HTTPException(status_code=400, detail=OTHER_BROWSER)
+    if not _same_starter(request, flow, payload.app_verifier):
+        raise HTTPException(status_code=400, detail=OTHER_BROWSER if flow.client is None else OTHER_APP)
     intent, user_id, error, error_status, notice = (
         flow.intent,
         flow.result_user_id,
@@ -631,6 +667,12 @@ async def complete(
         token_plain = token.plain
     await db.commit()
     return OidcCompleteOut(intent=intent, token=token_plain, user=UserOut.model_validate(user), detail=notice)
+
+
+def _same_starter(request: Request, flow: OidcFlow, app_verifier: str | None) -> bool:
+    if flow.client is None:
+        return same_browser(request, flow)
+    return app_verifier is not None and secrets.compare_digest(hash_token(app_verifier), flow.browser_hash)
 
 
 def handoff_flow_query(handoff: str):

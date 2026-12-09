@@ -336,6 +336,11 @@ class OidcFlow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     handoff_hash: Mapped[str | None] = mapped_column(String(64), unique=True, index=True, default=None)
+    # Null for a browser trip. "ios" for one the iPhone app started (#286): the
+    # app holds no cookie the provider's browser could carry, so `browser_hash`
+    # is instead the SHA-256 of a secret only the app knows, shown again at
+    # `POST /auth/oidc/complete`, and the callback returns to the app's scheme.
+    client: Mapped[str | None] = mapped_column(String(20), default=None)
     result_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), default=None)
     error: Mapped[str | None] = mapped_column(Text, default=None)
     error_status: Mapped[int | None] = mapped_column(Integer, default=None)
