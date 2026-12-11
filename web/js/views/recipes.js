@@ -5,7 +5,7 @@
 
 import { aisles, api } from "../api.js";
 import { confirmDialog, debounce, emptyState, fmtRel, html, openDialog, render, skeleton, toast, webHref } from "../dom.js";
-import { linesEditor } from "./lines.js";
+import { editable, linesEditor } from "./lines.js";
 
 let query = { search: "", tag: "", sort: "title", under30: false };
 // Ingested recipes bring every keyword their page carried, so a library of a
@@ -220,7 +220,7 @@ export async function renderRecipeDetail(root, recipeId) {
         <div class="card">
           <h2>Ingredients</h2>
           <ul class="ing-list" data-ings></ul>
-          <p class="sub ing-hint">Tap an ingredient to set its aisle, staple flag or verdict.</p>
+          <p class="sub ing-hint">Tap an ingredient to set its aisle, staple flag or verdict. Drag ⠿ to change the order.</p>
         </div>
         <div>
           ${recipe.source_url &&
@@ -260,10 +260,11 @@ export async function renderRecipeDetail(root, recipeId) {
 // Each line says what the household thinks of the food as well as how much:
 // a staple is usually in the cupboard already, and the verdict (Q17) is the
 // same one the shopping list carries to the shelf.
-function renderIngredientLines(list, recipe) {
+function renderIngredientLines(list, recipe, focusHandle = null) {
   render(list, html`${recipe.ingredients.map(
     (line, index) => html`
-      <li>
+      <li data-pos="${index}">
+        <button type="button" class="drag-handle" data-handle="${index}" aria-label="Move ${line.name}: up and down arrows" title="Drag to move ${line.name} (or focus it and use ↑ ↓)">⠿</button>
         <button type="button" class="ing-line" data-line="${index}" title="Edit ${line.name}: aisle, staple, verdict">
           <span class="qty">${line.display}</span>
           <span class="ing-name">${line.aisle} ${line.name}</span>
@@ -292,6 +293,111 @@ function renderIngredientLines(list, recipe) {
       }
       renderIngredientLines(list, recipe);
     });
+  }
+  enableReorder(list, recipe);
+  if (focusHandle !== null) list.querySelector(`[data-handle="${focusHandle}"]`)?.focus();
+}
+
+// Dragging a line by its grip changes the order, and the drop saves it: this
+// page has no Save button. Built on pointer events rather than HTML drag and
+// drop, which touch screens barely support, and the grip takes the arrow keys
+// so it is never mouse-only.
+function enableReorder(list, recipe) {
+  const middle = (element) => {
+    const box = element.getBoundingClientRect();
+    return box.top + box.height / 2;
+  };
+  for (const handle of list.querySelectorAll("[data-handle]")) {
+    handle.onpointerdown = (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      const item = handle.closest("li");
+      handle.setPointerCapture(event.pointerId);
+      item.classList.add("dragging");
+      // Follows the pointer: the line swaps past a neighbour once the pointer
+      // crosses that neighbour's middle. The release runs it too, since a fast
+      // flick can let go before its last move arrives. It is always the
+      // neighbour that moves: taking the dragged line out of the document,
+      // even for an instant, releases the pointer it holds.
+      const follow = (y) => {
+        while (item.previousElementSibling && y < middle(item.previousElementSibling)) {
+          list.insertBefore(item.previousElementSibling, item.nextElementSibling);
+        }
+        while (item.nextElementSibling && y > middle(item.nextElementSibling)) {
+          list.insertBefore(item.nextElementSibling, item);
+        }
+      };
+      handle.onpointermove = (move) => {
+        follow(move.clientY);
+        // A long list on a phone runs off the screen: nudge it along.
+        if (move.clientY < 60) window.scrollBy(0, -12);
+        else if (move.clientY > window.innerHeight - 60) window.scrollBy(0, 12);
+      };
+      handle.onpointerup = handle.onpointercancel = handle.onlostpointercapture = (end) => {
+        if (end.type === "pointerup") follow(end.clientY);
+        handle.onpointermove = handle.onpointerup = handle.onpointercancel = handle.onlostpointercapture = null;
+        item.classList.remove("dragging");
+        saveOrder(list, recipe, [...list.children].map((li) => Number(li.dataset.pos)), null);
+      };
+    };
+    handle.onkeydown = (event) => {
+      const step = { ArrowUp: -1, ArrowDown: 1 }[event.key];
+      if (!step) return;
+      event.preventDefault();
+      const from = Number(handle.dataset.handle);
+      const to = from + step;
+      if (to < 0 || to >= recipe.ingredients.length) return;
+      const order = recipe.ingredients.map((_, index) => index);
+      [order[from], order[to]] = [order[to], order[from]];
+      saveOrder(list, recipe, order, to);
+    };
+  }
+}
+
+// The new order shows at once and is saved behind it. Saves never overlap:
+// moves made while one is in flight are sent together when it lands, so the
+// last order anybody saw is the one that sticks. A refusal puts back the last
+// order the server accepted.
+const orderSaves = new WeakMap();
+
+function saveOrder(list, recipe, order, focusHandle) {
+  if (order.every((position, index) => position === index)) {
+    renderIngredientLines(list, recipe, focusHandle);
+    return;
+  }
+  if (!orderSaves.has(recipe)) orderSaves.set(recipe, { running: false, again: false, saved: recipe.ingredients });
+  recipe.ingredients = order.map((index) => recipe.ingredients[index]);
+  renderIngredientLines(list, recipe, focusHandle);
+  flushOrder(list, recipe);
+}
+
+async function flushOrder(list, recipe) {
+  const state = orderSaves.get(recipe);
+  if (state.running) {
+    state.again = true;
+    return;
+  }
+  state.running = true;
+  try {
+    do {
+      state.again = false;
+      const sent = recipe.ingredients;
+      // Each line goes back as it was written (spoons as spoons, the scraped
+      // text kept), so a reorder changes the order and nothing else.
+      await api(`/recipes/${recipe.id}`, {
+        method: "PATCH",
+        body: { ingredients: sent.map((line) => ({ name: line.name, ...editable(line), raw: line.raw ?? null })) },
+      });
+      state.saved = sent;
+    } while (state.again);
+    recipe.edited = true;
+    toast("New order saved.", "ok");
+  } catch (error) {
+    recipe.ingredients = state.saved;
+    renderIngredientLines(list, recipe);
+    toast(error.detail || error.message, "error");
+  } finally {
+    state.running = false;
   }
 }
 
@@ -474,7 +580,7 @@ export async function renderRecipeEditor(root, recipeId) {
     </div>
   `);
 
-  const lines = linesEditor(root.querySelector("[data-lines]"), recipe?.ingredients ?? []);
+  const lines = linesEditor(root.querySelector("[data-lines]"), recipe?.ingredients ?? [], { reorder: true });
 
   root.querySelector("[data-f]").onsubmit = async (event) => {
     event.preventDefault();

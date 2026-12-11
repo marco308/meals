@@ -636,7 +636,29 @@ fieldset.slot-picker legend { padding: 0; width: 100%; }
 }
 .ing-list li:last-child { border-bottom: 0; }
 .ing-list .qty { font-family: var(--mono); font-size: .82rem; color: var(--ink-soft); min-width: 4.5rem; text-align: right; flex: none; font-variant-numeric: tabular-nums; }
-.ing-list li { flex-direction: column; align-items: stretch; gap: .1rem; padding: 0; }
+.ing-list li { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; column-gap: .1rem; row-gap: .1rem; padding: 0; }
+.ing-list li > .ing-line, .ing-list li > .ing-note { grid-column: 2; }
+.drag-handle {
+  grid-row: 1 / span 2;
+  align-self: stretch;
+  padding: .45rem .3rem;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--ink-soft);
+  font: inherit;
+  line-height: 1.5;
+  cursor: grab;
+  touch-action: none; /* the finger drags the line, not the page */
+  user-select: none;
+  -webkit-user-select: none;
+  opacity: .45;
+}
+.ing-list li:hover .drag-handle, .drag-handle:focus-visible { opacity: 1; }
+.drag-handle:hover, .drag-handle:focus-visible { background: var(--cream-2); color: var(--ink); }
+.ing-list li.dragging { background: var(--cream-2); border-radius: 8px; box-shadow: 0 6px 18px rgb(0 0 0 / .18); position: relative; z-index: 1; }
+.ing-list li.dragging .drag-handle { cursor: grabbing; opacity: 1; }
+@media (hover: none) { .drag-handle { opacity: .8; } }
 .ing-line {
   display: flex;
   flex-wrap: wrap; /* on a phone the chips take their own row, not the name's room */
@@ -842,6 +864,7 @@ table.plain tr:last-child td { border-bottom: 0; }
 
 .line-row { display: grid; grid-template-columns: 6.5rem 7.5rem minmax(0, 1fr) auto; gap: .55rem; margin-bottom: .5rem; }
 .line-row input { padding: .45rem .65rem; }
+.line-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 
 /* ── login ──────────────────────────────────────────────────────────── */
 
