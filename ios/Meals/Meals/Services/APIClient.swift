@@ -565,6 +565,7 @@ extension APIClient {
             var entry: [String: Any] = ["name": line.name]
             if let quantity = line.quantity { entry["quantity"] = quantity }
             if let unit = line.unit { entry["unit"] = unit }
+            if let raw = line.raw { entry["raw"] = raw }
             return entry
         }
     }
