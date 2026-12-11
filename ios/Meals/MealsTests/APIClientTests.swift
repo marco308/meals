@@ -361,6 +361,45 @@ final class APIClientTests: XCTestCase {
         )
     }
 
+    /// A reorder sends every line back as it was (#278): the spoon it was
+    /// written in rather than ml, and the scraped text, so the order is the
+    /// only thing that changes.
+    func testUpdateRecipeCanSendLinesBackUnchanged() async throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let lines = try decoder.decode(
+            [RecipeLine].self,
+            from: Data(
+                #"""
+                [{"ingredient_id": "0e9bdb33-4c8a-4d5e-9d47-3f7c1f0d9a01", "name": "cumin", "aisle": "🌶️", "is_staple": false,
+                  "quantity": 10, "unit": "ml", "display_unit": "tsp", "display": "2 tsp", "raw": "2 tsp ground cumin"},
+                 {"ingredient_id": "0e9bdb33-4c8a-4d5e-9d47-3f7c1f0d9a02", "name": "salt", "aisle": "🌶️", "is_staple": true,
+                  "quantity": null, "unit": null, "display": "", "raw": null}]
+                """#.utf8
+            )
+        )
+        StubProtocol.handler = { request in
+            let body = request.httpBody ?? request.streamedBody()
+            let sent = try? JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
+            let lines = sent?["ingredients"] as? [[String: Any]]
+            XCTAssertEqual(lines?.map { $0["name"] as? String }, ["salt", "cumin"])
+            XCTAssertNil(lines?.first?["raw"])
+            XCTAssertEqual(lines?.last?["quantity"] as? Double, 2)
+            XCTAssertEqual(lines?.last?["unit"] as? String, "tsp")
+            XCTAssertEqual(lines?.last?["raw"] as? String, "2 tsp ground cumin")
+            return (
+                200,
+                Data(
+                    #"{"id": "61931d47-4154-418a-a43f-f734a0e3d888", "title": "Chilli", "source_url": null, "servings": null, "prep_minutes": null, "cook_minutes": null, "image_url": null, "instructions": null, "tags": [], "parse_source": "ai", "edited": true, "ingredients": []}"#
+                    .utf8
+                )
+            )
+        }
+        _ = try await client(protocolClass: StubProtocol.self).updateRecipe(
+            id: UUID(), ingredients: lines.reversed().map(\.unchanged)
+        )
+    }
+
     func testDeleteMeal() async throws {
         StubProtocol.handler = { request in
             XCTAssertEqual(request.httpMethod, "DELETE")
