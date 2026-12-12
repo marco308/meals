@@ -334,6 +334,14 @@ struct RecipeLine: Codable, Identifiable, Equatable, Sendable {
         }
         return LooseLine(name: name, quantity: quantity, unit: unit)
     }
+
+    /// The line exactly as it stands, scraped text included, for a write that
+    /// changes something else (the order) and must leave the line alone.
+    var unchanged: LooseLine {
+        var line = editable
+        line.raw = raw
+        return line
+    }
 }
 
 struct Recipe: Codable, Identifiable, Equatable, Sendable {
@@ -348,7 +356,8 @@ struct Recipe: Codable, Identifiable, Equatable, Sendable {
     let tags: [String]
     let parseSource: String
     let edited: Bool
-    let ingredients: [RecipeLine]
+    /// `var` so the order can change on screen before the server confirms it.
+    var ingredients: [RecipeLine]
     var imageUploaded: Bool? = nil
     var timesCooked: Int? = nil
     var lastCookedAt: String? = nil
@@ -696,6 +705,9 @@ struct LooseLine: Identifiable, Equatable, Sendable {
     var name: String
     var quantity: Double?
     var unit: String?
+    /// The text a line was scraped from. Only a write that leaves the line
+    /// as it was sends it back; an edited line has outgrown it.
+    var raw: String? = nil
 
     var display: String {
         let amount = ShoppingListStore.displayQuantity(quantity, unit)

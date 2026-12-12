@@ -222,6 +222,12 @@ struct RecipeDetailView: View {
     @State private var deleteError: String?
     @State private var showEditor = false
     @State private var cooking: Recipe?
+    // Reordering the ingredients (#278): the new order shows at once and is
+    // saved behind it, one save at a time, the last order winning.
+    @State private var savingOrder = false
+    @State private var orderChanged = false
+    @State private var lastSavedOrder: [RecipeLine]?
+    @State private var orderError: String?
 
     /// "×1.5 — serves 6" when the meal this screen stands in for scales the
     /// recipe, nil when it doesn't or when the recipe was opened from the
@@ -322,13 +328,23 @@ struct RecipeDetailView: View {
             }
 
             Section {
-                ForEach(recipe.ingredients) { line in
+                ForEach(Array(recipe.ingredients.enumerated()), id: \.element.id) { index, line in
                     IngredientLineRow(line: line) { reloadKey += 1 }
+                        // The drag is a long press, which VoiceOver can't make.
+                        .accessibilityAction(named: "Move up") {
+                            if index > 0 { moveIngredients(from: IndexSet(integer: index), to: index - 1) }
+                        }
+                        .accessibilityAction(named: "Move down") {
+                            if index < recipe.ingredients.count - 1 {
+                                moveIngredients(from: IndexSet(integer: index), to: index + 2)
+                            }
+                        }
                 }
+                .onMove(perform: moveIngredients)
             } header: {
                 Text("Ingredients")
             } footer: {
-                Text("Tap an ingredient to set its aisle, staple flag, or whether the premium version is worth it. \(Image(systemName: "cabinet")) marks a staple — it stays off the shopping list until the staples check.")
+                Text("Tap an ingredient to set its aisle, staple flag, or whether the premium version is worth it. Touch and hold one to drag it to a new place. \(Image(systemName: "cabinet")) marks a staple — it stays off the shopping list until the staples check.")
             }
 
             if let instructions = recipe.instructions, !instructions.isEmpty {
@@ -453,12 +469,59 @@ struct RecipeDetailView: View {
             }
         }
         .alert(
+            "Couldn't save the new order",
+            isPresented: .init(get: { orderError != nil }, set: { if !$0 { orderError = nil } })
+        ) {
+            Button("OK") { orderError = nil }
+        } message: {
+            Text(orderError ?? "")
+        }
+        .alert(
             "Couldn't delete",
             isPresented: .init(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })
         ) {
             Button("OK") { deleteError = nil }
         } message: {
             Text(deleteError ?? "")
+        }
+    }
+
+    /// A drop saves at once: this screen has no Save button. A move made while
+    /// a save is in flight goes with the next one, and a refusal puts back the
+    /// last order the server accepted. Lines go back exactly as they were
+    /// (spoons as spoons, scraped text kept), so only the order changes.
+    private func moveIngredients(from source: IndexSet, to destination: Int) {
+        guard var current = recipe else { return }
+        let before = current.ingredients
+        current.ingredients.move(fromOffsets: source, toOffset: destination)
+        guard current.ingredients != before else { return }
+        if lastSavedOrder == nil { lastSavedOrder = before }
+        recipe = current
+        orderChanged = true
+        if !savingOrder { Task { await saveOrder() } }
+    }
+
+    private func saveOrder() async {
+        savingOrder = true
+        defer { savingOrder = false }
+        while orderChanged, let current = recipe {
+            orderChanged = false
+            let sent = current.ingredients
+            do {
+                let updated = try await store.update(id: current.id, ingredients: sent.map(\.unchanged))
+                lastSavedOrder = sent
+                // The server's copy (now marked edited) once nothing has moved
+                // since; otherwise the next pass sends the newer order.
+                if !orderChanged {
+                    recipe = updated
+                    lastSavedOrder = nil
+                }
+            } catch {
+                if let saved = lastSavedOrder { recipe?.ingredients = saved }
+                lastSavedOrder = nil
+                orderChanged = false
+                orderError = error.localizedDescription
+            }
         }
     }
 }
