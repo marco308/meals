@@ -8,7 +8,7 @@
 # Both bases are pinned by digest (#259) so a rebuild cannot silently pick up
 # a republished tag; Dependabot's docker entry moves the pins. uv is its own
 # FROM stage rather than an inline COPY --from so Dependabot can see it.
-FROM ghcr.io/astral-sh/uv:0.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
+FROM ghcr.io/astral-sh/uv:0.14@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 FROM python:3.14-slim-bookworm@sha256:b295aff0442bf828c71e01c8e6f4eab2076635fd84acc31099132efda6baffb7
 COPY --from=uv /uv /uvx /usr/local/bin/
 
