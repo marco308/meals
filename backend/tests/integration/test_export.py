@@ -13,13 +13,15 @@ endpoint exists at all:
    §1) — leaving is not something a server gets to make difficult.
 """
 
+import asyncio
 import json
 from pathlib import Path
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from app import database
 from app.database import Base, build_engine, get_db
@@ -483,3 +485,112 @@ class TestItIsStreamed:
 
         doc = json.loads("".join(fragments))
         assert [recipe["title"] for recipe in doc["recipes"]] == [f"Recipe {index}" for index in range(5)]
+
+
+class TestDownloadsAreRationed:
+    """An export holds a database connection for as long as its reader takes,
+    so somebody who starts several and reads none could take the whole pool."""
+
+    @pytest.fixture
+    async def small_pool(self, tmp_path):
+        """The app on a real pool, with room for one more than the exports."""
+        small = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'pool.db'}",
+            poolclass=AsyncAdaptedQueuePool,
+            pool_size=export.MAX_DOWNLOADS + 1,
+            max_overflow=0,
+            pool_timeout=1,
+        )
+        async with small.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        maker = async_sessionmaker(small, expire_on_commit=False)
+
+        async def override():
+            async with maker() as session:
+                yield session
+
+        app.dependency_overrides[get_db] = override
+        try:
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                yield client, small.pool
+        finally:
+            app.dependency_overrides.clear()
+            await small.dispose()
+
+    @staticmethod
+    def unread(auth: dict) -> asyncio.Task:
+        """A download whose client takes the headers and then stops reading."""
+
+        async def receive():
+            await asyncio.Event().wait()
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                await asyncio.Event().wait()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/household/export",
+            "raw_path": b"/household/export",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"host", b"test"), (b"authorization", f"Bearer {auth['token']}".encode())],
+            "client": ("192.0.2.1", 1),
+            "server": ("test", 80),
+        }
+        return asyncio.create_task(app(scope, receive, send))
+
+    @staticmethod
+    async def until(condition) -> None:
+        async with asyncio.timeout(5):
+            while not condition():
+                await asyncio.sleep(0.01)
+
+    @staticmethod
+    async def abandon(tasks: list[asyncio.Task]) -> None:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_unread_downloads_leave_connections_for_everybody_else(self, small_pool):
+        client, pool = small_pool
+        people = [await register(client, email=f"p{n}@example.com") for n in range(export.MAX_DOWNLOADS + 1)]
+        *readers, late = people
+        tasks = [self.unread(auth) for auth in readers]
+        try:
+            await self.until(lambda: pool.checkedout() == export.MAX_DOWNLOADS)
+            again = await client.get("/household/export", headers=headers(readers[0]))
+            assert again.status_code == 429
+            assert "already running" in again.json()["detail"]
+            assert again.headers["retry-after"] == "60"
+            refused = await client.get("/household/export", headers=headers(late))
+            assert refused.status_code == 429
+            assert "other exports" in refused.json()["detail"]
+            assert (await client.get("/auth/me", headers=headers(late))).status_code == 200
+        finally:
+            await self.abandon(tasks)
+        # A client that hangs up gives its place back.
+        assert (await client.get("/household/export", headers=headers(late))).status_code == 200
+        assert (await client.get("/household/export", headers=headers(readers[0]))).status_code == 200
+
+    async def test_a_download_nobody_reads_is_dropped(self, small_pool, monkeypatch):
+        """With the client still connected, which is the point: nothing else
+        would ever end it."""
+        client, pool = small_pool
+        auth = await register(client)
+        monkeypatch.setattr(export, "STALLED_AFTER", 0.2)
+        task = self.unread(auth)
+        try:
+            await self.until(lambda: pool.checkedout() == 1)
+            await self.until(lambda: pool.checkedout() == 0)
+            assert (await client.get("/household/export", headers=headers(auth))).status_code == 200
+        finally:
+            await self.abandon([task])
+
+    async def test_one_after_another_is_never_refused(self, auth_client):
+        for _ in range(export.MAX_DOWNLOADS + 2):
+            assert (await auth_client.get("/household/export")).status_code == 200

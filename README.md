@@ -181,8 +181,11 @@ What it does, and what it deliberately doesn't (decision Q33):
   signs in with their password and links the provider from Settings.
 - **An account made this way has no password.** Deleting it, setting a password
   or leaving a household that would go with it ask for a fresh sign-in at the
-  provider instead. A reset code still sets a password, which is the way back if
-  the provider is ever turned off.
+  provider instead. That needs the provider to put `auth_time` in the ID token
+  when asked with `max_age`, as OpenID Connect requires; one that doesn't can
+  still sign people in, but not confirm these. A reset code still sets a
+  password, which is the way round that and the way back if the provider is
+  ever turned off.
 - **The OAuth consent page** (for connecting Claude to `/mcp`) offers the
   provider too, and still has to be approved after coming back.
 
@@ -529,7 +532,8 @@ ingredients, meals, plans, cooked history, supermarkets and every shopping list
 including archived ones — as one streamed JSON document. It is free on every
 tier and always will be: taking your data elsewhere is not something a server
 should be able to make difficult, and it is also the thing to run before a
-migration. Import is deliberately not built yet; it is a bigger design question
+migration. One runs at a time per household, and a few per server; a `429`
+means another is still going. Import is deliberately not built yet; it is a bigger design question
 (id collisions, ingredient folding) and it should not have held the export up.
 
 Per-household limits exist and are **off**: `LIMITS_PROFILE` is `unlimited`

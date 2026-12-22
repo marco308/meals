@@ -41,6 +41,7 @@ import json
 import secrets
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
@@ -280,7 +281,9 @@ def authorization_url(
 ) -> str:
     """Where to send the browser. `fresh_login` asks the provider to make the
     person sign in again rather than waving them through on an existing
-    session, which is what makes a return count as confirming something."""
+    session. Only asks: this URL passes through the browser, which can edit it,
+    so `identify` checks the answer. `max_age` is what obliges a provider to
+    send the `auth_time` that check reads (Core §3.1.2.1)."""
     settings = get_settings()
     params = {
         "response_type": "code",
@@ -293,7 +296,7 @@ def authorization_url(
         "code_challenge_method": "S256",
     }
     if fresh_login:
-        params["prompt"] = "login"
+        params |= {"prompt": "login", "max_age": "0"}
     separator = "&" if urlsplit(found.authorization_endpoint).query else "?"
     return found.authorization_endpoint + separator + urlencode(params, quote_via=quote)
 
@@ -318,9 +321,30 @@ def _clean(value: object, limit: int) -> str | None:
     return value[:limit] or None
 
 
-async def identify(code: str, *, verifier: str, nonce: str, redirect_uri: str) -> Identity:
+def _check_login_is_new(auth_time: object, since: datetime) -> None:
+    """Refuse unless the provider says the person signed in after `since`."""
+    if isinstance(auth_time, bool) or not isinstance(auth_time, int | float):
+        raise OidcError(
+            f"{provider_name()} didn't say when you signed in, so nothing was confirmed. Whoever runs this server "
+            "should set the provider to include auth_time in its ID tokens; until then, set a password with a "
+            "reset code (Forgot password on the sign-in page) and confirm with that",
+            "no_auth_time",
+        )
+    # Compared this way round so NaN is refused too.
+    if not auth_time >= since.timestamp() - _LEEWAY_SECONDS:
+        raise OidcError(
+            f"{provider_name()} let you through on an earlier sign-in instead of asking you to sign in again, so "
+            f"nothing was confirmed. Sign out of {provider_name()} and try again",
+            "stale_login",
+        )
+
+
+async def identify(
+    code: str, *, verifier: str, nonce: str, redirect_uri: str, signed_in_since: datetime | None = None
+) -> Identity:
     """Trade the code the provider sent back for an ID token, check it, and say
-    who it names. Raises OidcError for anything short of that."""
+    who it names. Raises OidcError for anything short of that. With
+    `signed_in_since`, that includes a login older than it."""
     settings = get_settings()
     found = await provider()
 
@@ -383,6 +407,10 @@ async def identify(code: str, *, verifier: str, nonce: str, redirect_uri: str) -
     subject = claims["sub"]
     if not isinstance(subject, str) or not subject or len(subject) > 255:
         raise _invalid("subject")
+
+    if signed_in_since is not None:
+        # The ID token's claim and never userinfo's: only this one is signed.
+        _check_login_is_new(claims.get("auth_time"), signed_in_since)
 
     profile = dict(claims)
     access_token = tokens.get("access_token")

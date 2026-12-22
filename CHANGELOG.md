@@ -22,6 +22,37 @@ The API contract is additive-only (see CLAUDE.md), so **Removed** and
 
 Nothing yet.
 
+## 2026-12-22: security fixes, reordering a recipe, and single sign-on for iOS
+
+Released as **1.16.0**. **Two migrations** (`807a17bc37c9`, then
+`c1f7a93e5d28`), each one nullable column and safe under a start-first rollout.
+**Playbook v26** (unchanged).
+
+### Security
+
+- **Confirming with the identity provider now checks that you signed in again.**
+  Deleting an account that has no password, setting its first password, or
+  leaving a household that would go with it needs a login the provider says
+  (`auth_time`) was made for it. Signing in normally no longer counts.
+  **Operators using single sign-on:** the provider has to include `auth_time`
+  in its ID tokens, or those three things need a password set with a reset code.
+- **Exports can't use up the database connections.** `GET /household/export`
+  runs one at a time per household and three at a time per server, answering
+  `429` with `Retry-After` beyond that, and a download nobody has read from for
+  a minute is dropped.
+
+### Added
+
+- **The server side of single sign-on in the iPhone app** (#286, #309).
+  `POST /auth/oidc/start`, `/link` and `/reauth` accept `client` and
+  `app_verifier_hash`, and `POST /auth/oidc/complete` accepts `app_verifier`,
+  so an app can make the trip bound by a secret instead of a cookie.
+- **Reordering a recipe's ingredients on the web** (#278, #310).
+
+### Changed
+
+- Dependency updates.
+
 ## 2026-11-23: a public demo, and editing a recipe over MCP
 
 Released as **1.15.0**. **No migrations.** **Playbook v26.** One new endpoint,

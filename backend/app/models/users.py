@@ -220,6 +220,11 @@ class AuthToken(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    # When the identity provider vouched for a login made for the trip that
+    # minted this session (`POST /auth/oidc/reauth`). Null for every other
+    # token: an ordinary sign-in may be waved through on a session the
+    # provider still has open, so it confirms nothing (`deps.signed_in_recently`).
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     # The OAuth connection this token was issued under; null for every other
     # kind. CASCADE so revoking a connection can never strand a live token,
     # though `services/oauth.revoke_grants` deletes them explicitly first.
