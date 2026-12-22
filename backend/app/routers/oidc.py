@@ -322,8 +322,8 @@ async def reauth(
     """Sign in at the identity provider again, to confirm something a password
     would: deleting your account, setting a first password, or leaving a
     household that would be deleted behind you. The provider is asked to make
-    you sign in afresh, and the session the trip returns counts as confirming
-    for the next few minutes."""
+    you sign in afresh, the trip is refused unless it says you did, and the
+    session it returns counts as confirming for the next few minutes."""
     if await _identity_of(db, user.id) is None:
         raise HTTPException(
             status_code=409,
@@ -350,6 +350,7 @@ class _Trip:
     code_verifier: str
     nonce: str
     redirect_uri: str
+    started_at: datetime
 
 
 def _to_app(handoff: str, client: str | None = None) -> RedirectResponse:
@@ -399,6 +400,7 @@ async def callback(request: Request, background: BackgroundTasks, db: DbSession)
         flow.code_verifier,
         flow.nonce,
         flow.redirect_uri,
+        as_aware(flow.expires_at) - FLOW_TTL,  # read before the claim below moves it
     )
     # Claimed before the provider is called: one return per trip, however
     # many times the browser replays this URL.
@@ -422,7 +424,11 @@ async def callback(request: Request, background: BackgroundTasks, db: DbSession)
         if not code:
             raise oidc.OidcError(f"{_name()} sent you back without signing you in; start again", "no_code")
         identity = await oidc.identify(
-            code, verifier=trip.code_verifier, nonce=trip.nonce, redirect_uri=trip.redirect_uri
+            code,
+            verifier=trip.code_verifier,
+            nonce=trip.nonce,
+            redirect_uri=trip.redirect_uri,
+            signed_in_since=trip.started_at if trip.intent == "reauth" else None,
         )
         user_id, notice = await _resolve(db, request, background, trip, identity)
         outcome = {"result_user_id": user_id, "notice": notice}
@@ -663,6 +669,8 @@ async def complete(
     if intent in ("signin", "reauth"):
         await purge_expired_sessions(db, user.id)
         token = session_token(user)
+        if intent == "reauth":
+            token.confirmed_at = datetime.now(UTC)
         db.add(token)
         token_plain = token.plain
     await db.commit()

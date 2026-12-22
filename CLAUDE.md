@@ -195,8 +195,10 @@ instrumentation a new feature usually needs.
   bound to the browser by a cookie hash, and the callback hands back a one-time
   handoff, never a token in a URL. `users.password_hash` is nullable: what a
   password confirms is confirmed for a passwordless account by
-  `deps.signed_in_recently` (a session under ten minutes old, which only a
-  fresh trip can mint for one), and a reset code still sets a password. The
+  `deps.signed_in_recently` (a session a `reauth` trip minted in the last ten
+  minutes, `auth_tokens.confirmed_at`; the trip is refused unless the ID
+  token's `auth_time` is newer than its start, because `prompt=login` is only a
+  request the browser can edit), and a reset code still sets a password. The
   OAuth consent page offers the provider too, and the return still has to be
   approved on a page carrying the handoff. The iPhone app (#286) can't carry
   that cookie out of its `ASWebAuthenticationSession`, so its trips are bound
@@ -379,6 +381,8 @@ instrumentation a new feature usually needs.
   `GET /household/export`, `planning/08-freemium.md` §1). Nothing in
   `app/limits.py` touches it and nothing ever should — "take your data and go
   self-host" being one request is the whole answer to the hostage objection.
+  The one thing that can say "wait" is `export.downloads` (one per household,
+  three per process): a download holds a pooled connection while it's read.
   Two rules hold it together: **explicit field lists, never
   `__table__.columns`**, so the next billing column added to `households` can't
   silently join the file (a test fails when a new column is neither exported

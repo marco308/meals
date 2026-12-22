@@ -64,6 +64,10 @@ class Provider:
             "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
         }
         self.userinfo: dict | None = None
+        #: When the person last typed their password at the provider. Asked for
+        #: a fresh login, it makes them do it again, unless `ignores_max_age`.
+        self.logged_in_at = int(time.time()) - 3600
+        self.ignores_max_age = False
         mock.get(DISCOVERY).mock(side_effect=lambda request: httpx.Response(200, json=self.discovery))
         mock.get(JWKS).mock(side_effect=lambda request: httpx.Response(200, json=self.jwks()))
         mock.post(TOKEN).mock(side_effect=self._token)
@@ -78,6 +82,8 @@ class Provider:
         provider would send them back."""
         query = {k: v[0] for k, v in parse_qs(urlsplit(authorization_url).query).items()}
         assert authorization_url.startswith(AUTHORIZE)
+        if query.get("max_age") == "0" and not self.ignores_max_age:
+            self.logged_in_at = int(time.time())
         code = uuid.uuid4().hex
         profile = {"email": f"{sub}@example.com", "email_verified": True, "name": sub.title(), **claims}
         self.pending[code] = {"query": query, "sub": sub, "claims": profile}
@@ -97,6 +103,7 @@ class Provider:
             "iat": now,
             "exp": now + 300,
             "nonce": pending["query"]["nonce"],
+            "auth_time": self.logged_in_at,
             **pending["claims"],
         }
         return {k: v for k, v in claims.items() if v is not None}
@@ -539,7 +546,9 @@ class TestLinking:
 class TestAnAccountWithoutAPassword:
     async def stale(self, engine) -> None:
         async with async_sessionmaker(engine)() as db:
-            await db.execute(update(AuthToken).values(created_at=datetime.now(UTC) - timedelta(minutes=30)))
+            then = datetime.now(UTC) - timedelta(minutes=30)
+            await db.execute(update(AuthToken).values(created_at=then))
+            await db.execute(update(AuthToken).where(AuthToken.confirmed_at.is_not(None)).values(confirmed_at=then))
             await db.commit()
 
     async def test_password_login_never_works_for_it(self, client, provider):
@@ -551,7 +560,8 @@ class TestAnAccountWithoutAPassword:
     async def test_deleting_it_needs_a_fresh_sign_in(self, client, provider, engine):
         out = (await go(client, provider)).json()
         bearer(client, out["token"])
-        await self.stale(engine)
+        # Seconds old, but an ordinary sign-in: a browser still signed in at
+        # the provider gets one of these without anybody typing anything.
         refused = await client.request("DELETE", "/auth/me", json={})
         assert refused.status_code == 403
         assert "POST /auth/oidc/reauth" in refused.json()["detail"]
@@ -569,7 +579,38 @@ class TestAnAccountWithoutAPassword:
         out = (await go(client, provider)).json()
         bearer(client, out["token"])
         url = (await client.post("/auth/oidc/reauth")).json()["authorization_url"]
-        assert parse_qs(urlsplit(url).query)["prompt"] == ["login"]
+        query = parse_qs(urlsplit(url).query)
+        assert query["prompt"] == ["login"]
+        assert query["max_age"] == ["0"]
+
+    async def test_a_provider_that_waves_you_through_confirms_nothing(self, client, provider):
+        """What editing `prompt` and `max_age` out of the URL gets you: a real
+        ID token, for the right person, from a login made an hour ago."""
+        out = (await go(client, provider)).json()
+        bearer(client, out["token"])
+        provider.ignores_max_age = True
+        response = await go(client, provider, start="/auth/oidc/reauth")
+        assert response.status_code == 400
+        assert "earlier sign-in" in response.json()["detail"]
+        assert (await client.request("DELETE", "/auth/me", json={})).status_code == 403
+
+    @pytest.mark.parametrize("auth_time", [None, "yesterday", True, float("nan")])
+    async def test_nor_does_one_that_will_not_say_when(self, client, provider, auth_time):
+        out = (await go(client, provider)).json()
+        bearer(client, out["token"])
+        response = await go(client, provider, start="/auth/oidc/reauth", auth_time=auth_time)
+        assert response.status_code == 400
+        assert "nothing was confirmed" in response.json()["detail"]
+
+    async def test_signing_in_normally_needs_no_auth_time(self, client, provider):
+        assert (await go(client, provider, auth_time=None)).status_code == 200
+
+    async def test_a_confirmation_runs_out(self, client, provider, engine):
+        out = (await go(client, provider)).json()
+        bearer(client, out["token"])
+        bearer(client, (await go(client, provider, start="/auth/oidc/reauth")).json()["token"])
+        await self.stale(engine)
+        assert (await client.request("DELETE", "/auth/me", json={})).status_code == 403
 
     async def test_reauth_as_somebody_else_confirms_nothing(self, client, provider, engine):
         await go(client, provider, sub="bob")
@@ -582,6 +623,7 @@ class TestAnAccountWithoutAPassword:
     async def test_it_can_set_a_first_password_while_fresh(self, client, provider, engine):
         out = (await go(client, provider)).json()
         bearer(client, out["token"])
+        bearer(client, (await go(client, provider, start="/auth/oidc/reauth")).json()["token"])
         response = await client.post("/auth/password", json={"new_password": "a-brand-new-password"})
         assert response.status_code == 200, response.text
         assert response.json()["user"]["has_password"] is True

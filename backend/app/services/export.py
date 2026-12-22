@@ -7,7 +7,7 @@ exactly as much on a server nobody pays for, where it is the thing to run
 before a migration and the per-household complement to the whole-database
 `backup/` sidecar — which deliberately restores whole rather than piecemeal.
 
-Three decisions shape the module:
+Four decisions shape the module:
 
 - **Streamed, row by row.** A 2,000-recipe household is not small, and neither
   buffering the document nor holding every ORM object is acceptable. Each table
@@ -21,6 +21,10 @@ Three decisions shape the module:
   and every reference to an ingredient or a recipe carries the name beside the
   id, so a human can read the file without joining anything. Ids are kept
   because they are what makes it importable in principle.
+- **A few at a time.** The query stays open while the client reads, so every
+  download holds a pooled database connection for as long as its reader takes.
+  `Downloads` bounds how many there can be, and `STALLED_AFTER` how long one may
+  hold its place without reading anything. Neither is a limit on exporting.
 - **Explicit field lists, never `__table__.columns`.** Reflecting the columns
   would mean the next column added to `households` — the next billing or quota
   field — silently joins the export, and one of those days it would be a
@@ -69,6 +73,38 @@ BATCH = 200
 #: Photos per round trip. Each is up to a megabyte or so, so a batch of BATCH
 #: of them would be the memory problem streaming exists to avoid.
 PHOTO_BATCH = 4
+
+#: Downloads running at once in this process, across every household. Well under
+#: the 15 connections SQLAlchemy's default pool holds, so that however slowly
+#: they are read, the rest of the app still has most of the pool.
+MAX_DOWNLOADS = 3
+
+#: Seconds a client may go without taking the next piece before its download is
+#: dropped. Any reader that is still reading, however slowly, never meets it.
+STALLED_AFTER = 60
+
+
+class Downloads:
+    """Which households have an export running: one each, `MAX_DOWNLOADS` in
+    all. In memory, because the pool it protects is this process's too."""
+
+    def __init__(self) -> None:
+        self._running: set[uuid.UUID] = set()
+
+    def begin(self, household_id: uuid.UUID) -> str | None:
+        """Take a place, or say why there isn't one."""
+        if household_id in self._running:
+            return "an export of your household is already running. Try again when it has finished"
+        if len(self._running) >= MAX_DOWNLOADS:
+            return "this server is busy with other exports. Nothing is wrong with yours; try again in a minute"
+        self._running.add(household_id)
+        return None
+
+    def end(self, household_id: uuid.UUID) -> None:
+        self._running.discard(household_id)
+
+
+downloads = Downloads()
 
 
 def _encode(value: Any) -> str:

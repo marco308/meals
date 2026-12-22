@@ -696,9 +696,12 @@ it is the authorization server. Decisions:
 - **No password is a real state, not a sentinel.** `users.password_hash` is
   nullable. Password login never matches it. What a password confirms
   (deleting the account, the household-collecting move, setting a first
-  password) is confirmed instead by a session minted in the last ten minutes,
-  which for a passwordless account can only come from a fresh trip to the
-  provider (`POST /auth/oidc/reauth`, sent with `prompt=login`). A reset code
+  password) is confirmed instead by a session minted in the last ten minutes by
+  a trip made for it (`POST /auth/oidc/reauth`, sent with `prompt=login` and
+  `max_age=0`). Those only ask, so the trip is refused unless the ID token's
+  signed `auth_time` is newer than its start, and an ordinary sign-in confirms
+  nothing however recent it is. A provider that never sends `auth_time` can't
+  confirm anything; a reset code is the way round. A reset code
   still sets a password: the way back if the operator ever turns the provider
   off. Unlinking is refused while it would leave no way in.
 - **The MCP consent page (Q27) offers it too, and coming back approves

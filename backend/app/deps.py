@@ -68,7 +68,7 @@ async def get_current_user(
     # (`POST /auth/logout` deletes the row it was presented with).
     request.state.token_kind = token.kind
     request.state.token_id = token.id
-    request.state.token_created_at = token.created_at
+    request.state.token_confirmed_at = token.confirmed_at
     return token.user
 
 
@@ -108,28 +108,28 @@ SessionUser = Annotated[User, Depends(get_session_user)]
 
 # ------------------------------------------------------ confirming without one
 
-#: How long a sign-in counts as "just now" for an account with no password.
+#: How long signing in again counts for an account with no password.
 REAUTH_WINDOW = timedelta(minutes=10)
 
 
 def signed_in_recently(request: Request) -> bool:
-    """Whether this request carries a session minted in the last
-    `REAUTH_WINDOW`.
+    """Whether this request carries a session that confirmed who is asking in
+    the last `REAUTH_WINDOW`.
 
     Deleting an account, and the move that would delete a household, ask for
     the password, which is what stops somebody holding only a copied token
     from doing either. An account made through the identity provider (Q33) has
     no password to ask for, so it confirms by signing in there again
-    (`POST /auth/oidc/reauth`, which asks the provider for a fresh login), and
-    the session that trip returns is what this recognises. Nothing else mints
-    a session for a passwordless account, so "a new session" and "a fresh
-    sign-in at the provider" are the same thing for every account this is
-    asked about.
+    (`POST /auth/oidc/reauth`), and only the session that trip returns is
+    recognised here. A new session is not enough: an ordinary sign-in needs no
+    credentials from somebody whose browser is still signed in at the provider,
+    whereas a reauth trip is refused unless the provider's signed `auth_time`
+    says the login was made for it (`oidc.identify`).
     """
     if getattr(request.state, "token_kind", None) != "session":
         return False
-    created = getattr(request.state, "token_created_at", None)
-    return created is not None and datetime.now(UTC) - as_aware(created) < REAUTH_WINDOW
+    confirmed = getattr(request.state, "token_confirmed_at", None)
+    return confirmed is not None and datetime.now(UTC) - as_aware(confirmed) < REAUTH_WINDOW
 
 
 def sign_in_again(action: str) -> str:
