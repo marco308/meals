@@ -518,14 +518,19 @@ class TestDownloadsAreRationed:
             await small.dispose()
 
     @staticmethod
-    def unread(auth: dict) -> asyncio.Task:
-        """A download whose client takes the headers and then stops reading."""
+    def unread(auth: dict) -> tuple[asyncio.Task, asyncio.Event]:
+        """A download whose client takes the headers and then stops reading,
+        and an event set once it has. Wait for that rather than for a held
+        connection: signing in checks one out before the download has asked
+        for its place."""
+        stopped = asyncio.Event()
 
         async def receive():
             await asyncio.Event().wait()
 
         async def send(message):
             if message["type"] == "http.response.body":
+                stopped.set()
                 await asyncio.Event().wait()
 
         scope = {
@@ -542,7 +547,7 @@ class TestDownloadsAreRationed:
             "client": ("192.0.2.1", 1),
             "server": ("test", 80),
         }
-        return asyncio.create_task(app(scope, receive, send))
+        return asyncio.create_task(app(scope, receive, send)), stopped
 
     @staticmethod
     async def until(condition) -> None:
@@ -560,9 +565,10 @@ class TestDownloadsAreRationed:
         client, pool = small_pool
         people = [await register(client, email=f"p{n}@example.com") for n in range(export.MAX_DOWNLOADS + 1)]
         *readers, late = people
-        tasks = [self.unread(auth) for auth in readers]
+        downloads = [self.unread(auth) for auth in readers]
         try:
-            await self.until(lambda: pool.checkedout() == export.MAX_DOWNLOADS)
+            await self.until(lambda: all(stopped.is_set() for _, stopped in downloads))
+            assert pool.checkedout() == export.MAX_DOWNLOADS
             again = await client.get("/household/export", headers=headers(readers[0]))
             assert again.status_code == 429
             assert "already running" in again.json()["detail"]
@@ -572,7 +578,7 @@ class TestDownloadsAreRationed:
             assert "other exports" in refused.json()["detail"]
             assert (await client.get("/auth/me", headers=headers(late))).status_code == 200
         finally:
-            await self.abandon(tasks)
+            await self.abandon([task for task, _ in downloads])
         # A client that hangs up gives its place back.
         assert (await client.get("/household/export", headers=headers(late))).status_code == 200
         assert (await client.get("/household/export", headers=headers(readers[0]))).status_code == 200
@@ -583,9 +589,10 @@ class TestDownloadsAreRationed:
         client, pool = small_pool
         auth = await register(client)
         monkeypatch.setattr(export, "STALLED_AFTER", 0.2)
-        task = self.unread(auth)
+        task, stopped = self.unread(auth)
         try:
-            await self.until(lambda: pool.checkedout() == 1)
+            await self.until(stopped.is_set)
+            assert pool.checkedout() == 1
             await self.until(lambda: pool.checkedout() == 0)
             assert (await client.get("/household/export", headers=headers(auth))).status_code == 200
         finally:
