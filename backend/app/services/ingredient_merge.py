@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Ingredient, ListItem, ListItemSource, MealIngredient, RecipeIngredient
 from app.services.ingredient_names import canonical_ingredient_name
+from app.services.shopping import match_item
 
 
 class MergeError(ValueError):
@@ -104,9 +105,8 @@ async def _repoint(db: AsyncSession, model: type, from_id: uuid.UUID, to_id: uui
 
 
 async def _merge_list_items(db: AsyncSession, from_id: uuid.UUID, to_id: uuid.UUID) -> None:
-    """Move the duplicate's list lines onto the keeper, collapsing the ones
-    that now collide on (list, ingredient, unit) — the same identity the rest
-    of the shopping code merges on.
+    """Move the duplicate's list lines onto the keeper, matching units and
+    amount-less shares just as we do when building the shopping list (Q28).
 
     Contributions move rather than being recomputed, so the line still knows
     *why* it is there (guiding principle 3) and its quantity stays the sum of
@@ -123,12 +123,12 @@ async def _merge_list_items(db: AsyncSession, from_id: uuid.UUID, to_id: uuid.UU
             .where(
                 ListItem.list_id == item.list_id,
                 ListItem.ingredient_id == to_id,
-                ListItem.unit == item.unit,
                 ListItem.id != item.id,
             )
+            .order_by(ListItem.created_at)
             .execution_options(populate_existing=True)
         )
-        target = existing.scalars().first()
+        target = match_item(existing.scalars().all(), item.unit)
         if target is None:
             item.ingredient_id = to_id
             continue

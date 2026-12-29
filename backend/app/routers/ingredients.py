@@ -189,9 +189,9 @@ async def merge_into_ingredient(
 
     Everything pointing at a duplicate — recipe lines, a meal's loose
     ingredients, shopping-list lines and their contributions — is repointed
-    here, so nothing loses track of why it is on the list. List lines that end
-    up on the same (ingredient, unit) are combined, and a combined line is
-    only still ticked off if both halves were.
+    here, so nothing loses track of why it is on the list. List lines with the
+    same unit are combined, and a line without an amount joins one with an
+    amount. A combined line is only still ticked off if both halves were.
 
     The keeper's aisle, staple flag and value tier are untouched: that
     curation is the household's, not the merge's. This is not reversible —

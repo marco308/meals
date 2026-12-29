@@ -1,3 +1,5 @@
+import pytest
+
 from tests.conftest import create_meal, create_plan, create_recipe, get_list, item_by_name
 
 
@@ -354,6 +356,38 @@ class TestDuplicates:
         garlic = item_by_name(shopping, "garlic", unit="clove")
         assert garlic["quantity"] == 5
         assert len(garlic["sources"]) == 2
+
+    @pytest.mark.parametrize("measured", ["salt", "table salt"])
+    async def test_merge_joins_an_amountless_share_to_the_measured_line(self, auth_client, measured):
+        """The keeper keeps its line id whichever ingredient supplied the amount (Q28)."""
+        keeper = (await auth_client.post("/ingredients", json={"name": "table salt"})).json()
+        duplicate = (await auth_client.post("/ingredients", json={"name": "salt"})).json()
+        lines = {}
+        for name in ("table salt", "salt"):
+            amount = {"quantity": 9, "unit": "g"} if name == measured else {}
+            lines[name] = (await auth_client.post("/shopping-list/items", json={"name": name, **amount})).json()
+
+        response = await auth_client.post(
+            f"/ingredients/{keeper['id']}/merge", json={"duplicate_ids": [duplicate["id"]]}
+        )
+        assert response.status_code == 200, response.text
+
+        (salt,) = (await get_list(auth_client))["items"]
+        assert (salt["id"], salt["name"]) == (lines["table salt"]["id"], "table salt")
+        assert (salt["quantity"], salt["unit"]) == (9, "g")
+        assert len(salt["sources"]) == 2
+
+    async def test_merge_keeps_incompatible_measured_units_separate(self, auth_client):
+        keeper = (await auth_client.post("/ingredients", json={"name": "garlic"})).json()
+        duplicate = (await auth_client.post("/ingredients", json={"name": "unobtainium"})).json()
+        await auth_client.post("/shopping-list/items", json={"name": "garlic", "quantity": 2, "unit": "clove"})
+        await auth_client.post("/shopping-list/items", json={"name": "unobtainium", "quantity": 30, "unit": "g"})
+
+        await auth_client.post(f"/ingredients/{keeper['id']}/merge", json={"duplicate_ids": [duplicate["id"]]})
+
+        shopping = await get_list(auth_client)
+        assert item_by_name(shopping, "garlic", unit="clove")["quantity"] == 2
+        assert item_by_name(shopping, "garlic", unit="g")["quantity"] == 30
 
     async def test_merged_line_unchecks_when_either_half_was_outstanding(self, auth_client):
         """A need that was still outstanding must not be quietly bought by the
