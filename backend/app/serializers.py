@@ -3,6 +3,8 @@
 from app.models import FreezerItem, Ingredient, ListItem, Meal, Plan, PlanMeal, Recipe, ShoppingList, Supermarket
 from app.schemas.catalog import (
     IngredientOut,
+    MethodLineOut,
+    MethodPartOut,
     RecipeLineOut,
     RecipeOut,
     RecipeStepOut,
@@ -12,7 +14,7 @@ from app.schemas.catalog import (
 from app.schemas.freezer import FreezerItemOut
 from app.schemas.planning import MealFreezerOut, MealOut, MealRecipeOut, PlanMealOut, PlanOut, PlanSummary
 from app.schemas.shopping import ListItemOut, ShoppingListOut, SourceOut, SupermarketRef
-from app.services import cook_steps
+from app.services import cook_steps, method_amounts
 from app.services.aisles import AISLE_ORDER, AISLES, UNKNOWN_AISLE
 from app.services.scaling import scaled_servings
 from app.services.slots import meal_slots
@@ -102,6 +104,10 @@ def _steps_fields(recipe: Recipe) -> dict:
         "steps_fingerprint": current,
         "steps_outdated": has_ai and not fresh,
         "steps_requested_at": recipe.cook_steps_requested_at,
+        "method": [
+            MethodLineOut(parts=[MethodPartOut(text=part.text, amount=part.amount) for part in line])
+            for line in method_amounts.method_lines(recipe.instructions, lines, steps if fresh else None)
+        ],
     }
 
 

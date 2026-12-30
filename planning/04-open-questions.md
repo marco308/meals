@@ -723,3 +723,24 @@ it is the authorization server. Decisions:
   5.1.1(v) needs. Guideline 4.8 doesn't ask for Sign in with Apple here: the
   provider is the server operator's own account system, not a social login,
   and the button exists only where that operator configured one.
+
+**Q34: amounts in the method, drawn and never saved** (2026-12-30). Finding
+the right line of the ingredients list for the step in hand was still fiddly on
+the recipe page, which has to work by itself for anyone not in cook mode.
+Filtering the list by tapping an ingredient was considered and dropped: it is
+a tap per food, and the eyes still leave the step. Decisions:
+
+- **Brackets beside the food's name, worked out on every read.** `RecipeOut`
+  gains `method`: the lines of `instructions`, cut into parts where an amount
+  belongs (`services/method_amounts.py`). `instructions` is untouched, because
+  an amount written into it would be wrong after the next edit. Parts rather
+  than offsets, because Python, JavaScript and Swift count characters
+  differently and an emoji would move the bracket.
+- **A wrong amount is worse than none.** One bracket per food, on its first
+  mention. None at all when the method uses the food in parts ("half the",
+  "the remaining"), states an amount itself anywhere, or the recipe lists the
+  food on two lines. Nor for one of something ("the pork chop (×1)").
+- **An assistant's steps (Q29) are what a split amount comes from.** Each
+  amount goes on the words its step was written from. A step reworded past
+  finding shows only foods used all at once.
+

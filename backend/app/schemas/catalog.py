@@ -165,6 +165,17 @@ class RecipeStepOut(BaseModel):
     ingredients: list[StepIngredientOut]
 
 
+class MethodPartOut(BaseModel):
+    text: str
+    amount: str | None = None  # shown in brackets straight after `text`: "100 ml"
+
+
+class MethodLineOut(BaseModel):
+    """One line of the method. Its parts' texts join up to the line exactly."""
+
+    parts: list[MethodPartOut]
+
+
 class RecipeOut(BaseModel):
     id: uuid.UUID
     title: str
@@ -197,6 +208,11 @@ class RecipeOut(BaseModel):
     steps_fingerprint: str = ""
     steps_outdated: bool = False
     steps_requested_at: datetime | None = None
+    # `instructions` for reading: its non-blank lines, cut where a food's
+    # amount belongs (Q34). Derived on every read and never written back, so
+    # send edits as `instructions`. Text in parts rather than offsets, because
+    # clients count characters differently.
+    method: list[MethodLineOut] = Field(default_factory=list)
 
 
 class RecipeSummary(BaseModel):

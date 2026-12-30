@@ -44,6 +44,25 @@ class TestMatchedSteps:
         assert recipe["steps"][1]["ingredients"][0]["amount"] == "500 g"
         assert recipe["steps"][0]["ingredients"][0]["amount"] == "1 tbsp"
 
+    async def test_the_method_comes_with_its_amounts_and_is_saved_without_them(self, auth_client):
+        recipe = await _recipe(auth_client)
+        shown = [
+            "".join(p["text"] + (f" ({p['amount']})" if p["amount"] else "") for p in m["parts"])
+            for m in recipe["method"]
+        ]
+        assert shown == [
+            "1. Heat the oil (1 tbsp) and soften the onion.",
+            "2. Add the minced beef (500 g) and brown it.",
+            "3. Tip in the tomatoes (2 tins).",
+        ]
+        assert recipe["instructions"] == METHOD
+
+    async def test_a_changed_quantity_changes_the_method_shown(self, auth_client):
+        recipe = await _recipe(auth_client)
+        lines = [{"name": "minced beef", "quantity": 250, "unit": "g"}]
+        edited = (await auth_client.patch(f"/recipes/{recipe['id']}", json={"ingredients": lines})).json()
+        assert [p["amount"] for m in edited["method"] for p in m["parts"] if p["amount"]] == ["250 g"]
+
     async def test_steps_are_read_aloud_in_words(self, auth_client):
         recipe = await create_recipe(auth_client, instructions="Bake at 200C for 20 mins.")
         assert recipe["steps"][0]["spoken"] == "Bake at 200 degrees for 20 minutes."

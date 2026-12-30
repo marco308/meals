@@ -23,6 +23,7 @@ listener, and a speech engine left to it says "two hundred gee".
 
 import hashlib
 import re
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 
@@ -59,17 +60,24 @@ def split_steps(instructions: str | None) -> list[Step]:
     steps: list[Step] = []
     section: str | None = None
     for raw in instructions[:MAX_METHOD_CHARS].splitlines():
-        line = raw.strip()
-        if not line or _BARE_STEP.match(line):
-            continue
-        text = _STEP_NUMBER.sub("", line, count=1).strip()
+        text = step_text(raw.strip())
         if not text:
             continue
-        if text.endswith(":") and len(text) <= _MAX_SECTION_CHARS:
+        if is_section(text):
             section = text[:-1].strip() or None
             continue
         steps.append(Step(text=text, section=section))
     return steps
+
+
+def step_text(line: str) -> str:
+    """A line of the method without its number; "" when that was all of it.
+    What is left is always the end of the line."""
+    return "" if _BARE_STEP.match(line) else _STEP_NUMBER.sub("", line, count=1).strip()
+
+
+def is_section(text: str) -> bool:
+    return text.endswith(":") and len(text) <= _MAX_SECTION_CHARS
 
 
 # ------------------------------------------------------------------ fingerprint
@@ -105,14 +113,19 @@ _DESCRIPTORS = frozenset(
 
 # Last words that make a name a product of its first: chicken stock is made
 # from chicken but is not "the chicken" a step means.
-_PRODUCTS = frozenset(
+PRODUCTS = frozenset(
     """
-    stock broth gravy sauce paste puree purée ketchup powder flakes granules cube
+    stock broth gravy sauce paste puree ketchup powder flakes granules cube
     oil vinegar juice zest extract essence milk cream water seeds
     """.split()  # noqa: SIM905 - a word list reads better as words
 )
 
 _WORD = re.compile(r"[a-z]+(?:'[a-z]+)?")
+# "purée" and "puree" are one word, and so are "goat’s" and "goat's". Letter
+# for letter, so a word's place in the folded text is its place in the text.
+_FOLD = {ord("’"): "'"} | {
+    code: unicodedata.normalize("NFD", chr(code))[0] for code in range(0xC0, 0x250) if chr(code).isalpha()
+}
 
 
 @dataclass(frozen=True)
@@ -137,11 +150,26 @@ class CookStep:
     ingredients: list[StepIngredient] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class Mention:
+    """A food named in a text, as a run of its words."""
+
+    start: int
+    end: int  # exclusive
+    ingredient_id: uuid.UUID
+
+
 def _words(text: str) -> list[str]:
-    return [singular_word(word) for word in _WORD.findall(text.lower().replace("’", "'"))]
+    return [word for word, _, _ in word_spans(text)]
 
 
-def _aliases(lines: list[Line]) -> dict[tuple[str, ...], uuid.UUID]:
+def word_spans(text: str) -> list[tuple[str, int, int]]:
+    """Each word, singular, and where it sits in `text.lower()`."""
+    folded = text.lower().translate(_FOLD)
+    return [(singular_word(match[0]), match.start(), match.end()) for match in _WORD.finditer(folded)]
+
+
+def food_aliases(lines: list[Line]) -> dict[tuple[str, ...], uuid.UUID]:
     """Each food's full name, and every word of it that names that food and
     no other in this recipe: "olive oil" is also "oil" unless there is a
     second oil, and "red onion" is "onion" but never "red". A word shared
@@ -163,15 +191,15 @@ def _aliases(lines: list[Line]) -> dict[tuple[str, ...], uuid.UUID]:
         if len(ids) > 1:
             # Shared by several: it still means the one that isn't a product
             # made from it, when there is exactly one of those.
-            ids = {i for i in ids if foods[i][-1] == word or foods[i][-1] not in _PRODUCTS}
+            ids = {i for i in ids if foods[i][-1] == word or foods[i][-1] not in PRODUCTS}
         if len(ids) == 1:
             aliases.setdefault((word,), next(iter(ids)))
     return aliases
 
 
-def _mentions(words: list[str], aliases: dict[tuple[str, ...], uuid.UUID]) -> list[uuid.UUID]:
-    """The foods a step names, in the order it names them. Longer names claim
-    their words first, so "chicken stock" is never also the chicken."""
+def find_mentions(words: list[str], aliases: dict[tuple[str, ...], uuid.UUID]) -> list[Mention]:
+    """Every naming of a food, in order. Longer names claim their words
+    first, so "chicken stock" is never also the chicken."""
     # Looked up by first word, so a step costs its own length rather than its
     # length times every name in the recipe.
     by_first_word: dict[str, list[tuple[int, tuple[str, ...]]]] = {}
@@ -182,21 +210,20 @@ def _mentions(words: list[str], aliases: dict[tuple[str, ...], uuid.UUID]) -> li
         for rank, alias in by_first_word.get(word, ()):
             if tuple(words[start : start + len(alias)]) == alias:
                 candidates.append((-len(alias), rank, start, alias))
-    found: list[tuple[int, uuid.UUID]] = []
+    found: list[Mention] = []
     claimed = [False] * len(words)
     for _, _, start, alias in sorted(candidates):
         size = len(alias)
         if any(claimed[start : start + size]):
             continue
         claimed[start : start + size] = [True] * size
-        found.append((start, aliases[alias]))
-    ordered: list[uuid.UUID] = []
-    seen: set[uuid.UUID] = set()
-    for _, ingredient_id in sorted(found, key=lambda pair: pair[0]):
-        if ingredient_id not in seen:
-            seen.add(ingredient_id)
-            ordered.append(ingredient_id)
-    return ordered
+        found.append(Mention(start, start + size, aliases[alias]))
+    return sorted(found, key=lambda mention: mention.start)
+
+
+def _foods_named(words: list[str], aliases: dict[tuple[str, ...], uuid.UUID]) -> list[uuid.UUID]:
+    """The foods a step names, once each, in the order it names them."""
+    return list(dict.fromkeys(mention.ingredient_id for mention in find_mentions(words, aliases)))
 
 
 def _amounts(lines: list[Line]) -> tuple[dict[uuid.UUID, str], dict[uuid.UUID, str]]:
@@ -215,13 +242,13 @@ def matched_steps(instructions: str | None, lines: list[Line]) -> list[CookStep]
     """Steps with the ingredients found in their text. A food's amount goes
     on the first step that names it: later mentions are usually the same
     food coming back ("return the chicken"), not more of it."""
-    aliases = _aliases(lines)
+    aliases = food_aliases(lines)
     names, amounts = _amounts(lines)
     seen: set[uuid.UUID] = set()
     steps: list[CookStep] = []
     for step in split_steps(instructions):
         ingredients = []
-        for ingredient_id in _mentions(_words(step.text), aliases):
+        for ingredient_id in _foods_named(_words(step.text), aliases):
             amount = amounts.get(ingredient_id) if ingredient_id not in seen else None
             seen.add(ingredient_id)
             ingredients.append(StepIngredient(ingredient_id, names[ingredient_id], amount))

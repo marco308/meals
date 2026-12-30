@@ -225,7 +225,7 @@ export async function renderRecipeDetail(root, recipeId) {
         <div>
           ${recipe.source_url &&
           html`<p class="sub">From ${sourceLink(recipe.source_url)}${recipe.parse_source === "ai" ? " · parsed by an AI" : ""}</p>`}
-          <div class="prose">${instructions(recipe.instructions)}</div>
+          <div class="prose">${method(recipe.method)}</div>
         </div>
       </div>
     </div>
@@ -508,15 +508,20 @@ function sourceLink(url) {
     : html`<span>${hostOf(url)}</span>`;
 }
 
-// instructions are free text; if most lines are numbered steps, render a list
-function instructions(text) {
-  if (!text) return html`<p class="sub">No method written down — the source link has it.</p>`;
-  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
-  const numbered = lines.filter((l) => /^\d+[.)]\s/.test(l));
+// The method is free text; if most lines are numbered steps, render a list.
+// The server says where each amount goes, and it is only ever drawn here: the
+// saved method doesn't have it, so a changed quantity is never out of date.
+function method(lines) {
+  if (!lines.length) return html`<p class="sub">No method written down — the source link has it.</p>`;
+  const number = /^\d+[.)]\s*/;
+  const numbered = lines.filter((line) => /^\d+[.)]\s/.test(line.parts[0].text));
+  const draw = (parts) =>
+    parts.map((part) => html`${part.text}${part.amount && html` <span class="step-amt">(${part.amount})</span>`}`);
   if (lines.length > 1 && numbered.length >= lines.length / 2) {
-    return html`<ol>${lines.map((l) => html`<li>${l.replace(/^\d+[.)]\s*/, "")}</li>`)}</ol>`;
+    return html`<ol>${lines.map(({ parts: [first, ...rest] }) =>
+      html`<li>${draw([{ ...first, text: first.text.replace(number, "") }, ...rest])}</li>`)}</ol>`;
   }
-  return lines.map((l) => html`<p>${l}</p>`);
+  return lines.map((line) => html`<p>${draw(line.parts)}</p>`);
 }
 
 // The core loop, one click: recipe → meal (reusing one named after it) →
