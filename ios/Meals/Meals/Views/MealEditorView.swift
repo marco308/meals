@@ -324,7 +324,7 @@ struct MealEditorView: View {
 
     private func scaleLabel(_ recipe: RecipeSummary) -> String {
         let scale = scales[recipe.id] ?? 1
-        let multiple = "×\(MealsUnits.amountText(scale))"
+        let multiple = MealsUnits.scaleText(scale)
         guard let servings = recipe.servings else { return "\(multiple) — batch cooking" }
         let feeds = "Serves \(MealsUnits.amountText((Double(servings) * scale).rounded()))"
         // The multiple is what the shopping list works in, so keep it visible

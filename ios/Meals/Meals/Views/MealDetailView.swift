@@ -36,7 +36,7 @@ struct MealDetailView: View {
     /// batch while the shopping list says otherwise (#32).
     static func scaleBadge(_ scale: Double?) -> String? {
         guard let scale, scale != 1 else { return nil }
-        return "×\(MealsUnits.amountText(scale))"
+        return MealsUnits.scaleText(scale)
     }
     @State private var showDeleteConfirm = false
     @State private var addedToPlan = false

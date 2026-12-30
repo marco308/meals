@@ -40,11 +40,17 @@ function slotChips(meal) {
   return meal.slots.map((slot) => html`<span class="chip">${slot}</span>`);
 }
 
+// One portion of a recipe for six is stored as 0.16666666666666666, which is
+// right for the sums and silly to read.
+function scaleText(scale) {
+  return `×${Number(scale.toFixed(2))}`;
+}
+
 // The multiplier behind a portion count, shown next to it because the
 // shopping list works in multiples and "×1.5" is how batch cooking is said.
 function timesLabel(entry) {
   const scale = (entry.wanted ?? entry.servings) / entry.servings;
-  return scale === 1 ? "" : `×${Number(scale.toFixed(2))}`;
+  return scale === 1 ? "" : scaleText(scale);
 }
 
 // Up to four of the meal's recipe photos as the card's picture, so a meal
@@ -196,7 +202,7 @@ export async function renderMealDetail(root, mealId) {
                 <a class="row-card" href="#/recipes/${recipe.id}">
                   <span class="rc-emoji" aria-hidden="true">📖</span>
                   <div class="rc-main">
-                    <div class="rc-title">${recipe.title}${recipe.scale && recipe.scale !== 1 ? html` <span class="chip butter">×${recipe.scale}</span>` : ""}</div>
+                    <div class="rc-title">${recipe.title}${recipe.scale && recipe.scale !== 1 ? html` <span class="chip butter">${scaleText(recipe.scale)}</span>` : ""}</div>
                     <div class="rc-sub">${recipe.scaled_servings ?? recipe.servings ? `serves ${recipe.scaled_servings ?? recipe.servings}` : ""}${recipe.times_cooked > 0 ? ` · cooked ${recipe.times_cooked}×` : ""}</div>
                   </div>
                 </a>

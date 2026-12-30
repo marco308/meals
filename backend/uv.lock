@@ -919,7 +919,7 @@ wheels = [
 
 [[package]]
 name = "meals-backend"
-version = "1.17.0"
+version = "1.17.1"
 source = { editable = "." }
 dependencies = [
     { name = "aiosmtplib" },
@@ -984,7 +984,7 @@ dev = [
 
 [[package]]
 name = "meals-mcp"
-version = "1.17.0"
+version = "1.17.1"
 source = { directory = "../mcp" }
 dependencies = [
     { name = "httpx" },
