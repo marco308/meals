@@ -3,7 +3,7 @@
 // is optimistic — the strike-through should never wait for a round trip.
 
 import { api, invalidateAisles } from "../api.js";
-import { confirmDialog, emptyState, fmtDate, html, render, skeleton, toast } from "../dom.js";
+import { chooseDialog, emptyState, fmtDate, html, render, skeleton, toast } from "../dom.js";
 
 let staplesMode = false;
 let showExcluded = false;
@@ -51,7 +51,7 @@ export async function renderShopping(root) {
           <button class="btn ghost" data-hide-ticked aria-pressed="${hideTicked ? "true" : "false"}">${hideLabel()}</button>
           <button class="btn ghost" data-staples>🧂 Staples check</button>
           <a class="btn ghost" href="#/list/archived">Previous shops</a>
-          <button class="btn" data-finish>Finish the shop</button>
+          <button class="btn" data-new-list>New list</button>
         </div>
       </div>
 
@@ -188,16 +188,19 @@ function bind(root, list, markets) {
     renderShopping(root);
   };
 
-  root.querySelector("[data-finish]").onclick = async () => {
-    const ok = await confirmDialog({
-      title: "Finish the shop?",
-      body: "This list is archived for the record and a fresh, empty one starts — adding meals to the plan fills it again.",
-      confirmLabel: "Finish",
-    });
-    if (!ok) return;
-    await api("/shopping-list/archive", { method: "POST" });
-    toast("Shop finished — fresh list started.", "ok");
-    renderShopping(root);
+  root.querySelector("[data-new-list]").onclick = async () => {
+    // Counted from the page, not from `list`: ticks land here first.
+    const rows = root.querySelectorAll(".aisle-columns .shop-item").length;
+    const ticked = root.querySelectorAll(".aisle-columns .shop-item.done").length;
+    const path = await chooseDialog(newListQuestion(ticked, rows - ticked));
+    if (!path) return;
+    try {
+      const { kept_items: kept } = await api(path, { method: "POST" });
+      toast(kept > 0 ? `New list started with ${kept} still to get.` : "Blank list started.", "ok");
+      renderShopping(root);
+    } catch (error) {
+      toast(error.detail || error.message, "error");
+    }
   };
 
   const addForm = root.querySelector("[data-add]");
@@ -450,6 +453,28 @@ function updateCounts(root) {
   syncHidden(root);
 }
 
+// Keeping what's left is only a different answer from starting blank when some
+// of the list was bought and some wasn't.
+function newListQuestion(ticked, left) {
+  const blank = { label: "Start blank", value: "/shopping-list/archive" };
+  if (left === 0) {
+    return { title: "Start a new list?", body: "This one moves to Previous shops and a blank list starts.", choices: [blank] };
+  }
+  const things = `${left} ${left === 1 ? "item" : "items"}`;
+  if (ticked === 0) {
+    return {
+      title: "Start a blank list?",
+      body: `Nothing is ticked off, so the ${things} still to get will move to Previous shops with this list.`,
+      choices: [blank],
+    };
+  }
+  return {
+    title: "Start a new list?",
+    body: `What's in the trolley moves to Previous shops. Keep the ${things} you didn't get, or start with nothing on the list.`,
+    choices: [blank, { label: `Keep ${things}`, value: "/shopping-list/clear-basket" }],
+  };
+}
+
 // "2 l milk" / "500g flour" / "2 tins of chopped tomatoes" / plain "milk".
 // The server enforces the unit convention (metric or a natural count) and its
 // 422 explains the conversion, so this parser can stay naive.
@@ -479,7 +504,7 @@ export async function renderShoppingArchive(root) {
         </div>
       </div>
       ${lists.length === 0
-        ? emptyState("🧾", "No previous shops yet", "Finish a shop and it lands here.")
+        ? emptyState("🧾", "No previous shops yet", "Start a new list and the old one lands here.")
         : html`
             <div class="card">
               <table class="plain">

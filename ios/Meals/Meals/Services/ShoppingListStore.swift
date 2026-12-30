@@ -58,15 +58,15 @@ struct HeldQueue: Codable, Equatable {
     var ops: [PendingOp]
 }
 
-/// A shop can't be finished while changes are still queued: ticks would land
+/// A new list can't be started while changes are still queued: ticks would land
 /// on the archived list and adds on the fresh one.
 struct StillSyncing: LocalizedError, Equatable {
     let count: Int
 
     var errorDescription: String? {
         count == 1
-            ? "1 change still syncing. Finish the shop once it has reached the server, or it will end up on the wrong list."
-            : "\(count) changes still syncing. Finish the shop once they have reached the server, or they will end up on the wrong list."
+            ? "1 change still syncing. Start the new list once it has reached the server, or it will end up on the wrong one."
+            : "\(count) changes still syncing. Start the new list once they have reached the server, or they will end up on the wrong one."
     }
 }
 
@@ -779,18 +779,32 @@ final class ShoppingListStore {
         persistCache()
     }
 
+    /// Lines `startNewList(keepingUnbought:)` would carry over: what the server
+    /// calls unbought, whichever "show" toggles are on here.
+    var unboughtItems: [ListItem] { projectedItems.filter(Self.isUnbought) }
+
+    /// The server's rule for `POST /shopping-list/clear-basket`: not ticked,
+    /// not "already have", and not a staple nobody said was low.
+    private nonisolated static func isUnbought(_ item: ListItem) -> Bool {
+        !item.checked && !item.excluded && (!item.isStaple || item.isNeededStaple)
+    }
+
     /// Sync first, so every tick and add lands on the list it was made on; only
-    /// then archive, and start the next list from nothing.
-    func finishShop() async throws {
+    /// then archive it. The next list starts blank, or with what wasn't bought.
+    func startNewList(keepingUnbought: Bool) async throws {
         await sync()
         guard pending.isEmpty else { throw StillSyncing(count: pending.count) }
         let generation = self.generation
-        try await api().archiveList()
+        if keepingUnbought {
+            try await api().clearBasket()
+        } else {
+            try await api().archiveList()
+        }
         guard generation == self.generation else { return }
-        // The server starts the next list empty. Show that now rather than the
-        // archived one, even if the refetch below can't get through.
+        // Show the next list now rather than the archived one, even if the
+        // refetch below can't get through. Kept lines keep their ids.
         if cache != nil {
-            cache?.payload.items = []
+            cache?.payload.items.removeAll { !keepingUnbought || !Self.isUnbought($0) }
             persistCache()
         }
         tickHistory = []

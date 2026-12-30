@@ -220,7 +220,12 @@ instrumentation a new feature usually needs.
   through `resync_meal_contributions`, which is a **diff, never a rebuild**: a
   line keeps its id for as long as anything needs it, because that id is what
   a phone's queued tick is addressed to (Q11). What an archived list holds
-  counts as bought, so an edit after "Finish shop" adds only the difference.
+  counts as bought, so an edit after the list is archived adds only the
+  difference. A new list starts one of two ways: `/archive` (blank) or
+  `/clear-basket`, which **moves** the unticked lines to the new list rather
+  than copying them, so ids and sources survive and nothing unbought is
+  archived as bought. It is an endpoint and not a flag on `/archive` because an
+  older server would ignore the flag and archive the lot.
   An archived list is history, so its sources outlive their plan-meal
   (`plan_meal_id` is `SET NULL` and `meal_name` is kept): a NULL
   `plan_meal_id` no longer means ad hoc, and `ad_hoc` is what says so. Never

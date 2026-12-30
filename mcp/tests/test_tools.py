@@ -154,6 +154,24 @@ class TestShoppingList:
         assert "isn't a staple" in result
 
     @respx.mock
+    async def test_finish_shop_keeps_what_was_not_bought(self):
+        """Losing what somebody still needs is the worse mistake, so a blank
+        list has to be asked for."""
+        clear = respx.post(f"{API}/shopping-list/clear-basket").mock(
+            return_value=httpx.Response(200, json={"archived_list_id": "a", "new_list_id": "b", "kept_items": 1})
+        )
+        assert "New list started with 1 item still to get" in await server.finish_shop()
+        assert clear.call_count == 1
+
+    @respx.mock
+    async def test_finish_shop_can_start_blank(self):
+        archive = respx.post(f"{API}/shopping-list/archive").mock(
+            return_value=httpx.Response(200, json={"archived_list_id": "a", "new_list_id": "b", "kept_items": 0})
+        )
+        assert "blank list started" in await server.finish_shop(keep_unbought=False)
+        assert archive.call_count == 1
+
+    @respx.mock
     async def test_add_to_list_flags_hidden_staples(self):
         respx.post(f"{API}/shopping-list/items").mock(
             return_value=httpx.Response(

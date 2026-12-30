@@ -44,7 +44,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 # they drift, and the backend suite fails if the guidance changes without a bump).
 # Instructions ship fresh on every connection, so this is the one channel that can
 # tell an assistant its installed skill snapshot has gone stale.
-PLAYBOOK_VERSION = 26
+PLAYBOOK_VERSION = 27
 
 # The caller's HTTP headers for the request being served, or None over stdio
 # (and in direct tool-function calls), where env-token auth applies.
@@ -1096,13 +1096,23 @@ async def need_staple(item_name: str, needed: bool = True) -> str:
 
 
 @mcp.tool()
-async def finish_shop() -> str:
-    """Archive the current shopping list after a shop and start a fresh one."""
+async def finish_shop(keep_unbought: bool = True) -> str:
+    """Archive the current shopping list after a shop and start a new one.
+    Anything not ticked off carries over to the new list. Pass
+    keep_unbought=False only when the user wants a completely blank list:
+    unticked items are then archived too."""
     try:
-        result = await _call("POST", "/shopping-list/archive")
+        path = "/shopping-list/clear-basket" if keep_unbought else "/shopping-list/archive"
+        result = await _call("POST", path)
     except ApiError as exc:
         return str(exc)
-    return f"Shop finished. List archived; fresh list started [id: {result['new_list_id']}]."
+    new_list = f"[id: {result['new_list_id']}]"
+    if not keep_unbought:
+        return f"List archived; blank list started {new_list}."
+    kept = result["kept_items"]
+    if kept == 0:
+        return f"Shop finished. Nothing was left to get, so the new list is empty {new_list}."
+    return f"Shop finished. New list started with {kept} {'item' if kept == 1 else 'items'} still to get {new_list}."
 
 
 # ---------------------------------------------------------------- supermarkets

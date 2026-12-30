@@ -282,8 +282,8 @@ class TestPublicPages:
 # Without this, guidance can ship under an unchanged number — which is exactly
 # what happened when the premium/budget tools landed on v1: a stale v1 copy
 # compared v1 to v1, found no drift, and never learned the tools existed.
-PINNED_PLAYBOOK_VERSION = 26
-PINNED_PLAYBOOK_DIGEST = "e0ed9625e18f2c31ad08d20782ead2cc7b87f9fda2887b7a35f0b6e757f3ca3b"
+PINNED_PLAYBOOK_VERSION = 27
+PINNED_PLAYBOOK_DIGEST = "43d44dde1c2826b33a051d98609099fa639b28a13fc2501b5ded3dd269119d05"
 
 _VERSION_STAMP = re.compile(r"<!--\s*playbook-version:\s*\d+\s*-->\n?")
 _VERSION_PROSE = re.compile(r"playbook v\d+", re.IGNORECASE)

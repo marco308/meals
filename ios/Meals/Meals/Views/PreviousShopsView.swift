@@ -26,7 +26,7 @@ struct PreviousShopsView: View {
                     ContentUnavailableView(
                         "No previous shops yet",
                         systemImage: "checkmark.seal",
-                        description: Text("Finish a shop and it lands here, for the record.")
+                        description: Text("Start a new list and the old one lands here, for the record.")
                     )
                 }
 

@@ -10,8 +10,8 @@ struct ShoppingListView: View {
     /// keeps the text so it can be corrected rather than typed again.
     @State private var quickAddProblem: String?
     @State private var showStaplesCheck = false
-    @State private var showFinishConfirm = false
-    @State private var finishError: String?
+    @State private var showNewListChoice = false
+    @State private var newListError: String?
     @State private var showChecked = false
     /// The household's saved stores, for the "we're at Aldi today" switch.
     /// Loaded best-effort — offline, the menu simply doesn't offer the switch
@@ -181,11 +181,24 @@ struct ShoppingListView: View {
                         Button("Previous shops", systemImage: "clock.arrow.circlepath") {
                             showPreviousShops = true
                         }
-                        Button("Finish shop", systemImage: "checkmark.seal") {
-                            showFinishConfirm = true
+                        Button("New list", systemImage: "cart.badge.plus") {
+                            showNewListChoice = true
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
+                    }
+                    // On the menu, not the list: it points at what it is attached to.
+                    .confirmationDialog(
+                        "Start a new list?",
+                        isPresented: $showNewListChoice,
+                        titleVisibility: .visible
+                    ) {
+                        if canKeepUnbought {
+                            Button("Keep \(unboughtCount)") { startNewList(keepingUnbought: true) }
+                        }
+                        Button("Start blank", role: .destructive) { startNewList(keepingUnbought: false) }
+                    } message: {
+                        Text(newListMessage)
                     }
                 }
             }
@@ -218,25 +231,41 @@ struct ShoppingListView: View {
             } message: {
                 Text(marketError ?? "")
             }
-            .confirmationDialog(
-                "Archive this list and start fresh?",
-                isPresented: $showFinishConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("Finish shop", role: .destructive) {
-                    Task {
-                        do {
-                            try await store.finishShop()
-                        } catch {
-                            finishError = error.localizedDescription
-                        }
-                    }
-                }
-            }
-            .alert("Couldn't finish the shop", isPresented: .init(get: { finishError != nil }, set: { if !$0 { finishError = nil } })) {
-                Button("OK") { finishError = nil }
+            .alert("Couldn't start a new list", isPresented: .init(get: { newListError != nil }, set: { if !$0 { newListError = nil } })) {
+                Button("OK") { newListError = nil }
             } message: {
-                Text(finishError ?? "")
+                Text(newListError ?? "")
+            }
+        }
+    }
+
+    /// Keeping what's left is only a different answer from starting blank when
+    /// some of the list was bought and some wasn't.
+    private var canKeepUnbought: Bool {
+        !store.unboughtItems.isEmpty && !store.checkedItems.isEmpty
+    }
+
+    private var unboughtCount: String {
+        let count = store.unboughtItems.count
+        return count == 1 ? "1 unbought item" : "\(count) unbought items"
+    }
+
+    private var newListMessage: String {
+        if canKeepUnbought {
+            return "What's in the basket moves to Previous shops. Keep what you didn't get, or start with nothing on the list."
+        }
+        if store.unboughtItems.isEmpty {
+            return "This one moves to Previous shops and a blank list starts."
+        }
+        return "Nothing is in the basket, so \(unboughtCount) will move to Previous shops with this list."
+    }
+
+    private func startNewList(keepingUnbought: Bool) {
+        Task {
+            do {
+                try await store.startNewList(keepingUnbought: keepingUnbought)
+            } catch {
+                newListError = error.localizedDescription
             }
         }
     }
@@ -246,7 +275,7 @@ struct ShoppingListView: View {
             return "Pull to refresh once you're online — after that the list works offline."
         }
         if !store.checkedItems.isEmpty {
-            return "Everything's in the basket. Finish the shop from the menu, or open the basket below to undo one."
+            return "Everything's in the basket. Start a new list from the menu, or open the basket below to undo one."
         }
         return "Add meals to the plan or quick-add items above."
     }

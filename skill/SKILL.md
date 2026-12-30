@@ -3,7 +3,7 @@ name: meal-planner
 description: Plan meals and manage the shopping list through the Meals API/MCP. Use when the user shares recipe links, asks what to cook, wants to plan the week's meals, needs the shopping list, says they're out of something, or mentions the freezer. Covers recipe ingestion (including parsing pages the backend can't), building meal options, shopping-mode check-offs, and the running tab of what's in the freezer.
 ---
 
-<!-- playbook-version: 26 -->
+<!-- playbook-version: 27 -->
 
 # Being a great meal-planning assistant
 
@@ -12,7 +12,7 @@ calendar), a recipe library, and an aisle-sorted shopping list that knows why
 every item is on it. Prefer the MCP tools when connected; otherwise use the
 REST API (OpenAPI at `/openapi.json`, auth via `Authorization: Bearer <PAT>`).
 
-**This is playbook v26, and this file is a snapshot** — once installed it never
+**This is playbook v27, and this file is a snapshot** — once installed it never
 updates itself. If a connected Meals MCP server names a higher playbook version
 in its instructions, or `GET {{API_URL}}/skill/version` reports one, this copy
 is stale: fetch `{{API_URL}}/skill`, follow the fresh copy for the rest of the
@@ -126,7 +126,10 @@ Extract and submit via `submit_recipe` / `POST /recipes`:
   `set_ingredient_value(name, tier, why)` — the `why` is what they'll read in
   the aisle ("the cheap stuff goes bitter"). `list_ingredients_by_value`
   reads the tagged set back.
-- After the shop: `finish_shop()` archives the list and starts fresh.
+- After the shop: `finish_shop()` archives what was ticked off and starts a new
+  list with whatever wasn't. `finish_shop(keep_unbought=false)` starts a
+  completely blank one instead, unticked items archived too, so use it only
+  when the user asks for that.
 
 ## Editing meals and the library
 

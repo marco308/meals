@@ -22,6 +22,24 @@ The API contract is additive-only (see CLAUDE.md), so **Removed** and
 
 Nothing yet.
 
+## 2026-12-30: a new list that keeps what you didn't get
+
+Released as **1.17.0**. **No migrations.** **Playbook v27.** One new endpoint.
+
+### Added
+
+- **Start a new list without losing what you didn't get.**
+  `POST /shopping-list/clear-basket` archives what was ticked off and moves the
+  unticked lines to the new list, still attached to the meals that need them.
+  "Already have it" lines and staples nobody marked as low are archived with
+  the shop. On the web, "New list" offers that or a blank list, which is what
+  "Finish the shop" always did (`POST /shopping-list/archive`, unchanged).
+
+### Changed
+
+- **The assistant's `finish_shop` keeps unticked items by default.** Pass
+  `keep_unbought=false` for a blank list.
+
 ## 2026-12-22: security fixes, reordering a recipe, and single sign-on for iOS
 
 Released as **1.16.0**. **Two migrations** (`807a17bc37c9`, then

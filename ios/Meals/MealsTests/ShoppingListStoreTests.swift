@@ -95,6 +95,14 @@ final class FakeShoppingAPI: ShoppingAPI {
         list = TestData.payload([])
         onArchive?()
     }
+
+    /// Like the server: what's unticked moves to the next list.
+    func clearBasket() async throws {
+        try failIfTold()
+        calls.append("clear")
+        list = TestData.payload(list.items.filter { !$0.checked && !$0.excluded && (!$0.isStaple || $0.isNeededStaple) })
+        onArchive?()
+    }
 }
 
 /// Holds whoever waits on it until the test opens it.
@@ -620,7 +628,7 @@ final class ShoppingListStoreTests: XCTestCase {
         let store = makeStore(api)
         await store.sync()
         store.toggleChecked(onion)
-        try await store.finishShop()
+        try await store.startNewList(keepingUnbought: false)
         XCTAssertTrue(store.tickHistory.isEmpty)
     }
 
@@ -1115,7 +1123,7 @@ final class ShoppingListStoreTests: XCTestCase {
         await store.sync()
 
         api.failWith = nil
-        try await store.finishShop()
+        try await store.startNewList(keepingUnbought: false)
 
         let archived = try XCTUnwrap(api.calls.firstIndex(of: "archive"))
         XCTAssertEqual(
@@ -1136,7 +1144,7 @@ final class ShoppingListStoreTests: XCTestCase {
         api.patchFailures[onion.id] = .server(status: 503, detail: "Service Unavailable")
         store.toggleChecked(onion)
         do {
-            try await store.finishShop()
+            try await store.startNewList(keepingUnbought: false)
             XCTFail("a shop with changes still queued must not be archived")
         } catch let error as StillSyncing {
             XCTAssertEqual(error.count, 1)
@@ -1156,9 +1164,30 @@ final class ShoppingListStoreTests: XCTestCase {
 
         // Archived, and the signal goes before the fresh list comes back.
         api.onArchive = { [unowned api] in api.failWith = .offline }
-        try await store.finishShop()
+        try await store.startNewList(keepingUnbought: false)
         XCTAssertEqual(api.archiveCount, 1)
         XCTAssertTrue(store.displayItems.isEmpty, "the archived list isn't shown as if it were still this shop")
+    }
+
+    func testKeepingTheUnboughtLeavesOnlyThoseLinesEvenOffline() async throws {
+        let onion = TestData.item(name: "onion", checked: true)
+        let tablets = TestData.item(name: "dishwasher tablets")
+        let rice = TestData.item(name: "rice", excluded: true)
+        let salt = TestData.item(name: "salt", isStaple: true)
+        let oil = TestData.item(name: "olive oil", isStaple: true, stapleNeeded: true)
+        let api = FakeShoppingAPI(list: TestData.payload([onion, tablets, rice, salt, oil]))
+        let store = makeStore(api)
+        await store.sync()
+        XCTAssertEqual(Set(store.unboughtItems.map(\.id)), [tablets.id, oil.id])
+
+        // The signal goes before the new list comes back.
+        api.onArchive = { [unowned api] in api.failWith = .offline }
+        try await store.startNewList(keepingUnbought: true)
+
+        XCTAssertTrue(api.calls.contains("clear"))
+        XCTAssertEqual(api.archiveCount, 0, "a blank list was not asked for")
+        XCTAssertEqual(Set(store.cache?.payload.items.map(\.id) ?? []), [tablets.id, oil.id])
+        XCTAssertTrue(store.checkedItems.isEmpty)
     }
 
     // MARK: Quick add

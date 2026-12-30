@@ -113,6 +113,7 @@ class SupermarketUpdate(BaseModel):
 class ArchiveOut(BaseModel):
     archived_list_id: uuid.UUID
     new_list_id: uuid.UUID
+    kept_items: int = 0  # unticked lines carried onto the new list; always 0 from /archive
 
 
 class SuggestionsOut(BaseModel):

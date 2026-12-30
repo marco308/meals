@@ -9,7 +9,14 @@ from app.deps import CurrentUser, DbSession
 from app.models import ListItem, ShoppingList
 from app.schemas.shopping import AdhocItemIn, ArchiveOut, ListItemOut, ListItemUpdate, ShoppingListOut
 from app.serializers import list_item_out, shopping_list_out
-from app.services.shopping import add_adhoc_item, archive_and_replace, get_active_list, get_list_full, needed_by_a_plan
+from app.services.shopping import (
+    add_adhoc_item,
+    archive_and_replace,
+    clear_basket,
+    get_active_list,
+    get_list_full,
+    needed_by_a_plan,
+)
 from app.services.supermarkets import effective_aisle_order, get_active_supermarket
 
 router = APIRouter(prefix="/shopping-list", tags=["shopping-list"])
@@ -97,11 +104,26 @@ async def delete_item(item_id: uuid.UUID, user: CurrentUser, db: DbSession) -> N
 
 @router.post("/archive", response_model=ArchiveOut)
 async def archive_shopping_list(user: CurrentUser, db: DbSession) -> ArchiveOut:
-    """Finish the shop: archive the current list and start a fresh empty one."""
+    """Start a blank list: archive the current one, unticked lines included,
+    and start a fresh empty one. To keep what the shop didn't get, use
+    POST /shopping-list/clear-basket instead."""
     active = await get_active_list(db, user.household_id)
     fresh = await archive_and_replace(db, active)
     await db.commit()
     return ArchiveOut(archived_list_id=active.id, new_list_id=fresh.id)
+
+
+@router.post("/clear-basket", response_model=ArchiveOut)
+async def clear_shopping_basket(user: CurrentUser, db: DbSession) -> ArchiveOut:
+    """Finish the shop but keep what wasn't bought: ticked lines are archived
+    and every unticked one moves to the new list, still knowing which meal
+    needs it (`kept_items` says how many). 'Already have it' lines and staples
+    nobody marked as low are archived with the shop. For a completely blank
+    list, use POST /shopping-list/archive."""
+    active = await get_active_list(db, user.household_id)
+    fresh, kept = await clear_basket(db, active)
+    await db.commit()
+    return ArchiveOut(archived_list_id=active.id, new_list_id=fresh.id, kept_items=kept)
 
 
 class ArchivedListSummary(BaseModel):

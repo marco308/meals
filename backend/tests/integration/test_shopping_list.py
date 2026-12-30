@@ -3,7 +3,7 @@ import uuid
 
 import pytest
 
-from tests.conftest import create_meal, create_plan, create_recipe, get_list, item_by_name
+from tests.conftest import create_meal, create_plan, create_recipe, get_list, item_by_name, register
 
 JSON = {"Content-Type": "application/json"}  # for bodies httpx's json= would refuse to encode
 
@@ -433,6 +433,87 @@ class TestArchive:
         await auth_client.post(f"/plans/{planned_week['plan']['id']}/meals", json={"meal_id": extra["id"]})
         fresh = await get_list(auth_client)
         assert [item["name"] for item in fresh["items"]] == ["bread"]
+
+
+class TestClearBasket:
+    """Finish the shop, but keep what wasn't bought: the other way to start a
+    new list. Ticked lines are archived and the rest move across."""
+
+    async def tick(self, client, *names: str) -> dict:
+        before = await get_list(client)
+        for name in names:
+            line = item_by_name(before, name)
+            await client.patch(f"/shopping-list/items/{line['id']}", json={"checked": True})
+        return before
+
+    async def test_unticked_lines_move_and_ticked_ones_are_archived(self, auth_client, planned_week):
+        before = await self.tick(auth_client, "minced beef", "onion")
+        response = await auth_client.post("/shopping-list/clear-basket")
+        assert response.status_code == 200
+
+        fresh = await get_list(auth_client)
+        assert response.json() == {
+            "archived_list_id": before["id"],
+            "new_list_id": fresh["id"],
+            "kept_items": len(before["items"]) - 2,
+        }
+        # Same lines, not copies: ids (which another phone's queued ticks are
+        # addressed to), amounts and the meals that need them all survive.
+        kept = [item for item in before["items"] if item["name"] not in ("minced beef", "onion")]
+        assert [(i["id"], i["quantity"], i["sources"]) for i in fresh["items"]] == [
+            (i["id"], i["quantity"], i["sources"]) for i in kept
+        ]
+        archived = await exported_list(auth_client, before["id"])
+        assert {item["name"] for item in archived["items"]} == {"minced beef", "onion"}
+
+    async def test_already_have_and_unneeded_staples_stay_behind(self, auth_client):
+        for name in ("milk", "rice", "salt", "olive oil"):
+            await auth_client.post("/shopping-list/items", json={"name": name})
+        shopping = await get_list(auth_client)
+        rice, salt, oil = (item_by_name(shopping, name) for name in ("rice", "salt", "olive oil"))
+        await auth_client.patch(f"/shopping-list/items/{rice['id']}", json={"excluded": True})
+        for staple in (salt, oil):
+            await auth_client.patch(f"/ingredients/{staple['ingredient_id']}", json={"is_staple": True})
+        await auth_client.patch(f"/shopping-list/items/{oil['id']}", json={"staple_needed": True})
+
+        assert (await auth_client.post("/shopping-list/clear-basket")).json()["kept_items"] == 2
+        fresh = await get_list(auth_client, include_staples="true", include_excluded="true")
+        assert {item["name"] for item in fresh["items"]} == {"milk", "olive oil"}
+        assert item_by_name(fresh, "olive oil")["staple_needed"] is True
+
+    async def test_a_kept_line_still_belongs_to_its_meal(self, auth_client, planned_week):
+        await self.tick(auth_client, "minced beef")
+        await auth_client.post("/shopping-list/clear-basket")
+
+        # Neither counted as bought nor doubled when the recipe changes...
+        await edit_recipe(auth_client, planned_week["spag_recipe"]["id"], spag_lines(minced_beef=600, spaghetti=500))
+        fresh = await get_list(auth_client)
+        assert item_by_name(fresh, "minced beef")["quantity"] == 100
+        assert item_by_name(fresh, "spaghetti")["quantity"] == 500
+
+        # ...and it comes off with the meal.
+        plan_id = planned_week["plan"]["id"]
+        await auth_client.delete(f"/plans/{plan_id}/meals/{planned_week['spag_plan_meal_id']}")
+        assert item_by_name(await get_list(auth_client), "spaghetti") is None
+
+    async def test_a_late_tick_from_another_phone_lands_on_the_new_list(self, auth_client):
+        milk = (await auth_client.post("/shopping-list/items", json={"name": "milk"})).json()
+        await auth_client.post("/shopping-list/clear-basket")
+        assert (
+            await auth_client.patch(f"/shopping-list/items/{milk['id']}", json={"checked": True})
+        ).status_code == 200
+        assert item_by_name(await get_list(auth_client), "milk")["checked"] is True
+
+    async def test_only_this_household_is_touched(self, client):
+        ours, theirs = [
+            {"Authorization": f"Bearer {(await register(client, email=email))['token']}"}
+            for email in ("ours@example.com", "theirs@example.com")
+        ]
+        for headers in (ours, theirs):
+            await client.post("/shopping-list/items", json={"name": "milk"}, headers=headers)
+        before = (await client.get("/shopping-list", headers=theirs)).json()
+        await client.post("/shopping-list/clear-basket", headers=ours)
+        assert (await client.get("/shopping-list", headers=theirs)).json() == before
 
 
 class TestResync:

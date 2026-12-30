@@ -146,6 +146,33 @@ export function confirmDialog({ title, body, confirmLabel = "Confirm", danger = 
   });
 }
 
+/** A question with more than one yes. Resolves to the chosen `value`, or null
+ *  for Cancel and Escape. `choices` run left to right; the last is the default. */
+export function chooseDialog({ title, body, choices }) {
+  return new Promise((resolve) => {
+    const dialog = openDialog(html`
+      <h2>${title}</h2>
+      <p>${body}</p>
+      <div class="dialog-actions">
+        <button class="btn ghost" data-x="cancel">Cancel</button>
+        ${choices.map(
+          (choice, i) =>
+            html`<button class="btn ${i < choices.length - 1 ? "ghost" : ""}" data-choice="${i}">${choice.label}</button>`,
+        )}
+      </div>
+    `);
+    const settle = (value) => {
+      resolve(value);
+      dialog.close();
+    };
+    for (const button of dialog.querySelectorAll("[data-choice]")) {
+      button.onclick = () => settle(choices[Number(button.dataset.choice)].value);
+    }
+    dialog.querySelector('[data-x="cancel"]').onclick = () => settle(null);
+    dialog.addEventListener("cancel", () => resolve(null)); // Escape
+  });
+}
+
 export const skeleton = () => html`
   <div class="skeleton"><div class="bone"></div><div class="bone"></div><div class="bone"></div></div>
 `;
