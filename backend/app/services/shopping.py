@@ -15,10 +15,10 @@ import uuid
 from collections import defaultdict
 from collections.abc import Iterable
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import ListItem, ListItemSource, Meal, PlanMeal, ShoppingList
+from app.models import Ingredient, ListItem, ListItemSource, Meal, PlanMeal, ShoppingList
 from app.schemas.shopping import AdhocItemIn
 from app.services.catalog import get_or_create_ingredient
 from app.services.densities import to_bought_unit
@@ -212,6 +212,40 @@ async def archive_and_replace(db: AsyncSession, shopping_list: ShoppingList) -> 
     db.add(fresh)
     await db.flush()
     return fresh
+
+
+async def clear_basket(db: AsyncSession, shopping_list: ShoppingList) -> tuple[ShoppingList, int]:
+    """Archive the list, but carry what the shop didn't get onto the fresh one.
+    Returns the new list and how many lines came with it.
+
+    What comes along is what the list shows by default and nobody ticked. An
+    "already have it" line stays behind: it isn't needed, and carried over it
+    would quietly hide the next meal's need for the same food. So does a staple
+    nobody marked as low, which is the staples check retiring with the shop.
+
+    Lines are moved, not copied. A line keeps its id, so a tick another phone
+    queued against it still lands (Q11), and keeps its sources, so taking the
+    meal off the plan still takes it off. Staying off the archived list is also
+    what keeps it from counting as bought when a meal is edited later.
+
+    One UPDATE rather than a read and a write per line, so a tick landing at
+    the same moment is either in the basket or not, never lost in between."""
+    fresh = await archive_and_replace(db, shopping_list)
+    staples = select(Ingredient.id).where(
+        Ingredient.household_id == shopping_list.household_id, Ingredient.is_staple.is_(True)
+    )
+    moved = await db.execute(
+        update(ListItem)
+        .where(
+            ListItem.list_id == shopping_list.id,
+            ListItem.checked.is_(False),
+            ListItem.excluded.is_(False),
+            or_(ListItem.staple_needed.is_(True), ListItem.ingredient_id.not_in(staples)),
+        )
+        .values(list_id=fresh.id)
+        .execution_options(synchronize_session=False)
+    )
+    return fresh, moved.rowcount
 
 
 def _by_line(contributions: list[Contribution]) -> dict[Key, list[Share]]:

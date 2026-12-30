@@ -843,6 +843,7 @@ protocol ShoppingAPI: Sendable {
     func addItem(_ payload: AdhocPayload) async throws -> ListItem
     func deleteItem(id: UUID) async throws
     func archiveList() async throws
+    func clearBasket() async throws
 }
 
 extension APIClient: ShoppingAPI {
@@ -895,5 +896,19 @@ extension APIClient: ShoppingAPI {
 
     func archiveList() async throws {
         try await raw("POST", "/shopping-list/archive")
+    }
+
+    /// Archives what was ticked; the rest moves to the new list, ids and all.
+    /// Its own endpoint, so a server from before it says 404 rather than
+    /// archiving everything.
+    func clearBasket() async throws {
+        do {
+            try await raw("POST", "/shopping-list/clear-basket")
+        } catch APIError.server(let status, _) where status == 404 || status == 405 {
+            throw APIError.server(
+                status: status,
+                detail: "This server can't keep unbought items yet. Update it, or start a blank list."
+            )
+        }
     }
 }
