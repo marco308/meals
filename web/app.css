@@ -686,6 +686,7 @@ fieldset.slot-picker legend { padding: 0; width: 100%; }
 .prose p { margin: 0 0 .9rem; }
 .prose ol { margin: 0; padding-left: 1.3rem; }
 .prose ol li { margin-bottom: .7rem; padding-left: .3rem; }
+.prose .step-amt { color: var(--ink-soft); font-size: .92em; font-variant-numeric: tabular-nums; }
 .prose ol li::marker { font-family: var(--display); font-weight: 800; color: var(--tomato); }
 
 .meta-chips { display: flex; gap: .45rem; flex-wrap: wrap; margin: .6rem 0 0; }

@@ -338,7 +338,10 @@ instrumentation a new feature usually needs.
   method and the set of foods, and served only while that still matches:
   linking by `ingredient_id`, because lines are recreated on every edit.
   Writing steps does not mark a recipe `edited`. `spoken` is the server's, so
-  every client reads a step the same way.
+  every client reads a step the same way. `method` (Q34,
+  `services/method_amounts.py`) is `instructions` cut into parts where a food's
+  amount goes in brackets: drawn, never saved. A wrong amount is worse than
+  none, so a food the method splits or already measures gets no bracket.
 - **The household's assistant webhook is the one outbound call to an address
   a household typed in** (`services/assistant.py`). It gets ingestion's guard
   (https, public addresses, pinned dial) unless the operator lists the host in

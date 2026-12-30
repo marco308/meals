@@ -22,6 +22,24 @@ The API contract is additive-only (see CLAUDE.md), so **Removed** and
 
 Nothing yet.
 
+## 2026-12-30: amounts in the method
+
+Released as **1.18.0**. **No migrations.** One new response field.
+
+### Added
+
+- **A recipe's method says how much, where it says what.** On the web, "Pour in
+  the cider" reads "Pour in the cider (100 ml)", on the first mention of each
+  food. The saved method is unchanged, so a corrected quantity shows at once.
+  Foods used in parts ("half the butter") get no bracket unless your assistant
+  has prepared the recipe's steps, which carry an amount for each. The API
+  serves it as `method` on a recipe, ready for the iPhone app to use.
+
+### Fixed
+
+- **Cook mode matches accented words.** "Tomato purée" in a step is now the
+  tomato puree in the ingredients, not the chopped tomatoes.
+
 ## 2026-12-30: a readable multiplier
 
 Released as **1.17.1**. **No migrations.** The iPhone app has the same fix
