@@ -20,7 +20,11 @@ The API contract is additive-only (see CLAUDE.md), so **Removed** and
 
 ## Unreleased
 
-**No migrations.** One new response field.
+Nothing yet.
+
+## 2026-12-30: amounts in the method
+
+Released as **1.18.0**. **No migrations.** One new response field.
 
 ### Added
 
