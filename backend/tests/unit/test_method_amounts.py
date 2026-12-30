@@ -91,6 +91,54 @@ def test_stock_is_not_the_chicken():
     assert _show("Add chicken stock.", _foods(chicken="500 g")) == "Add chicken stock."
 
 
+@pytest.mark.parametrize(
+    ("foods", "method", "shown"),
+    [
+        # All from real recipes.
+        (
+            {"burger_sauce": "some", "brioche_bun": "×4"},
+            "Toast the burger buns.",
+            "Toast the burger buns (×4).",
+        ),
+        (
+            {"pickled_green_chilli": "×8", "red_onion": "×2"},
+            "Scatter over the pickled onion.",
+            "Scatter over the pickled onion (×2).",
+        ),
+        (
+            {"fish_sauce": "3 tbsp", "garlic": "2 cloves"},
+            "To make the garlic dipping sauce, pound the garlic. Add the fish sauce.",
+            "To make the garlic dipping sauce, pound the garlic (2 cloves). Add the fish sauce (3 tbsp).",
+        ),
+        (
+            {"crunchy_peanut_butter": "2 tbsp"},
+            "To make the peanut dipping sauce, warm the peanut butter.",
+            "To make the peanut dipping sauce, warm the peanut butter (2 tbsp).",
+        ),
+        (
+            {"lemon": "zest of 1"},
+            "Lemon finish: grate over the lemon.",
+            "Lemon finish: grate over the lemon (zest of 1).",
+        ),
+        (
+            {"lemon": "×2", "tahini": "50 g"},
+            "Drizzle with the lemon tahini.",
+            "Drizzle with the lemon tahini.",
+        ),
+        # A label is not an instruction that ends in a colon.
+        ({"butter": "50 g"}, "Melt the butter: it should foam.", "Melt the butter (50 g): it should foam."),
+        ({"butter": "50 g"}, "Stir. Butter finish: beat it in.", "Stir. Butter finish: beat it in."),
+        # And what the shorter names are for.
+        ({"olive_oil": "1 tbsp"}, "Heat the oil.", "Heat the oil (1 tbsp)."),
+        ({"red_onion": "×2"}, "Fry the onion.", "Fry the onion (×2)."),
+        ({"chicken_thigh": "500 g"}, "Brown the chicken.", "Brown the chicken (500 g)."),
+        ({"roasted_curry_powder": "2 tbsp"}, "Add the curry powder.", "Add the curry powder (2 tbsp)."),
+    ],
+)
+def test_a_shared_word_is_not_the_food(foods, method, shown):
+    assert _show(method, _foods(**foods)) == shown
+
+
 def test_an_accent_does_not_hide_a_word():
     lines = _foods(chopped_tomatoes="2 tins", tomato_puree="2 tbsp")
     assert _show("Stir in the tomato purée, then the tomatoes.", lines) == (
@@ -159,7 +207,9 @@ class TestAssistantSteps:
         assert _show(self.METHOD, lines, steps) == self.METHOD.replace("onion", "onion (×2)")
 
 
-@pytest.mark.parametrize("unit", ["butter ", "half ", "1 ", "( ", "butter (", "a ", "the remaining butter, "])
+@pytest.mark.parametrize(
+    "unit", ["butter ", "half ", "1 ", "( ", "butter (", "a ", "the remaining butter, ", "butter: ", "butter dipping "]
+)
 def test_a_hostile_method_is_linear(unit):
     lines = _foods(butter="50 g")
     method = unit * (MAX_METHOD_CHARS // len(unit))

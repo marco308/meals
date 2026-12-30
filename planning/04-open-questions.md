@@ -528,8 +528,12 @@ and a list of ingredients with floury hands. Decisions:
   sauce:") heads the steps below it.
 - **Which ingredients a step uses comes from the server first, by name.**
   `services/cook_steps.py` finds each food's name in the step (either number),
-  or a single word of the name that no other food in the recipe shares and
-  that is not a descriptor ("onion" for red onion, never "red"). It runs on
+  or a shorter way to say it that no other food in the recipe shares: some of
+  its words ("curry powder" for roasted curry powder), or the one word that
+  says what it is ("onion" for red onion, never "red"; "bun" for brioche bun,
+  never "burger" for burger sauce). That word is the last one, or the one
+  before a cut or a shape ("chicken" for chicken thigh). A bare "sauce" or
+  "paste" is the one being made, so it matches nothing. It runs on
   every server with no AI involved, which is why it is the baseline. Its
   limits are deliberate: no splitting an amount, no "the remaining
   ingredients", and an ambiguous word matches nothing rather than a guess. A
@@ -739,7 +743,10 @@ a tap per food, and the eyes still leave the step. Decisions:
 - **A wrong amount is worse than none.** One bracket per food, on its first
   mention. None at all when the method uses the food in parts ("half the",
   "the remaining"), states an amount itself anywhere, or the recipe lists the
-  food on two lines. Nor for one of something ("the pork chop (×1)").
+  food on two lines. Nor for one of something ("the pork chop (×1)"), a food
+  that names something else ("garlic dipping sauce", "lemon tahini") or one in
+  a step's label ("Lemon finish: …"). The cost is a few fair short names,
+  "the Worcestershire" for one, that now show nothing.
 - **An assistant's steps (Q29) are what a split amount comes from.** Each
   amount goes on the words its step was written from. A step reworded past
   finding shows only foods used all at once.

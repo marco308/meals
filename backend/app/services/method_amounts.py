@@ -17,6 +17,7 @@ import uuid
 from bisect import bisect_left
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import pairwise
 
 from app.services.cook_steps import (
     MAX_METHOD_CHARS,
@@ -107,6 +108,9 @@ _HELD_BACK = re.compile(r"[^.;!?]*?\b(?:reserving|saving|holding back|keeping (?
 _BRACKETED = re.compile(r"\s?\(([^)]*)")
 # "Butter the tin", "oil a baking tray", but not "the butter a little at a time".
 _VERB_OBJECT = re.compile(r"\s(?:a|an|the|your)\s(?!little\b|bit\b)")
+# "Lemon finish: grate over the zest" names the step, not the lemon. A few
+# words with no "the" among them, or it would be an instruction.
+_LABEL = re.compile(r"(?:^|[.!?]\s)\s?(?![^:]{0,40}\b(?:the|a|an|your)\b)[^.,;:!?()]{1,40}:(?=\s)")
 _THE = re.compile(r"\b(?:the|your)\s$")
 
 
@@ -203,13 +207,23 @@ def _read(texts: list[str], readable: set[int], lines: list[Line]) -> tuple[list
         spans = word_spans(text)
         lowered = text.lower()
         offset = len(line) - len(text)
+        labels = [match.span() for match in _LABEL.finditer(lowered)][::-1]
+        mentions = find_mentions([word for word, _, _ in spans], aliases)
+        compounds = _compounds(mentions, spans, lowered)
         previous_end = 0
-        for mention in find_mentions([word for word, _, _ in spans], aliases):
+        for mention in mentions:
             if spans[mention.start][1] < previous_end:
                 continue  # "pork chop" named by both its words
             end_word = _whole_name(spans, mention, names[mention.ingredient_id], lowered)
             start, end = spans[mention.start][1], spans[end_word - 1][2]
-            if not _is_something_else(spans, end_word, lowered, start, end):
+            while labels and labels[-1][1] <= start:
+                labels.pop()
+            is_label = bool(labels) and labels[-1][0] <= start
+            if (
+                not is_label
+                and mention not in compounds
+                and not _is_something_else(spans, end_word, lowered, start, end)
+            ):
                 before = lowered[max(previous_end, start - _REACH) : start]
                 named.append(
                     _Named(
@@ -227,6 +241,16 @@ def _read(texts: list[str], readable: set[int], lines: list[Line]) -> tuple[list
     return named, words
 
 
+def _compounds(mentions: list[Mention], spans: list[tuple[str, int, int]], text: str) -> set[Mention]:
+    """Foods named side by side are one thing made of both: garlic butter,
+    lemon tahini. Neither one's amount is the amount of that."""
+    found: set[Mention] = set()
+    for one, other in pairwise(mentions):
+        if one.ingredient_id != other.ingredient_id and text[spans[one.end - 1][2] : spans[other.start][1]] == " ":
+            found |= {one, other}
+    return found
+
+
 def _whole_name(spans: list[tuple[str, int, int]], mention: Mention, names: set[str], text: str) -> int:
     """Where the name stops, so an amount never lands inside "pork chops"."""
     end = mention.end
@@ -242,8 +266,15 @@ def _whole_name(spans: list[tuple[str, int, int]], mention: Mention, names: set[
 def _is_something_else(spans: list[tuple[str, int, int]], end_word: int, text: str, start: int, end: int) -> bool:
     if text[end : end + 1] == "-" and text[end + 1 : end + 2].isalpha():
         return True  # "tomato-based"
-    if end_word < len(spans) and spans[end_word][0] in _NOT_THE_FOOD and text[end : spans[end_word][1]] == " ":
-        return True
+    at = end
+    for word, word_start, word_end in spans[end_word : end_word + 2]:
+        if text[at:word_start] != " ":
+            break
+        if word in _NOT_THE_FOOD:
+            return True
+        if not word.endswith("ing"):  # "garlic dipping sauce"
+            break
+        at = word_end
     return bool(_VERB_OBJECT.match(text, end)) and not _THE.search(text[max(0, start - 6) : start])
 
 

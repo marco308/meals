@@ -332,8 +332,10 @@ instrumentation a new feature usually needs.
 - **Cook mode's steps are derived, never stored as the method** (Q29,
   `services/cook_steps.py`). `instructions` stays one text field; `steps` is
   computed from it on every read, with each step's ingredients matched by name
-  (a word another food shares matches nothing, unless the other is a product
-  of it: "chicken" is the thigh, not the stock). An assistant may write better
+  or by the word that says what the food is, never one that only says which
+  ("bun" is the brioche bun, "burger" is not the burger sauce). A word
+  another food shares matches nothing, unless the other is a product of it:
+  "chicken" is the thigh, not the stock. An assistant may write better
   steps with `PUT /recipes/{id}/steps`, stored against a `fingerprint` of the
   method and the set of foods, and served only while that still matches:
   linking by `ingredient_id`, because lines are recreated on every edit.
