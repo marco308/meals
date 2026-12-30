@@ -127,4 +127,11 @@ final class UnitVocabularyTests: XCTestCase {
         XCTAssertEqual(MealsUnits.amountText(.infinity), "inf")
         XCTAssertEqual(Double(MealsUnits.amountText(1e19)), 1e19, "the editor has to read back what it wrote")
     }
+
+    func testScaleTextRoundsForReading() {
+        XCTAssertEqual(MealsUnits.scaleText(1.0 / 6), "×0.17")
+        XCTAssertEqual(MealsUnits.scaleText(4.0 / 3), "×1.33")
+        XCTAssertEqual(MealsUnits.scaleText(1.5), "×1.5")
+        XCTAssertEqual(MealsUnits.scaleText(2), "×2")
+    }
 }

@@ -22,6 +22,17 @@ The API contract is additive-only (see CLAUDE.md), so **Removed** and
 
 Nothing yet.
 
+## 2026-12-30: a readable multiplier
+
+Released as **1.17.1**. **No migrations.** The iPhone app has the same fix
+waiting for its next build.
+
+### Fixed
+
+- **A scaled recipe's badge is rounded.** One portion of a recipe for six read
+  "×0.16666666666666666" on the meal page; it now reads "×0.17". The stored
+  scale, and so the shopping list, is unchanged.
+
 ## 2026-12-30: a new list that keeps what you didn't get
 
 Released as **1.17.0**. **No migrations.** **Playbook v27.** One new endpoint.

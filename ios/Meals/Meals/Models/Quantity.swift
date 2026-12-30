@@ -91,6 +91,13 @@ enum MealsUnits {
         if let whole = Int(exactly: value) { return String(whole) }
         return String(value)
     }
+
+    /// "×1.5", to two decimal places. One portion of a recipe for six is
+    /// stored as 0.16666666666666666, which is right for the sums and silly to
+    /// read. Display only: `amountText` stays exact, because editors read it back.
+    static func scaleText(_ scale: Double) -> String {
+        "×\(amountText((scale * 100).rounded() / 100))"
+    }
 }
 
 /// Reads "200 g frozen peas" — and, since #30, "frozen peas 200g" — into its
