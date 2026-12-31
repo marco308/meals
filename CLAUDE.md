@@ -230,6 +230,16 @@ instrumentation a new feature usually needs.
   (`plan_meal_id` is `SET NULL` and `meal_name` is kept): a NULL
   `plan_meal_id` no longer means ad hoc, and `ad_hoc` is what says so. Never
   mutate `ListItem.quantity` — it's a derived property.
+- **Two requests at once are settled by the database, not by a read** (#324).
+  A household has one active list because `uq_shopping_lists_one_active` says
+  so; a check-then-insert goes through `database.insert_if_absent` (`ON
+  CONFLICT DO NOTHING`, then read the row back), not a caught `IntegrityError`
+  in a savepoint, which pysqlite commits early; a count or a flag moves by one
+  conditional `UPDATE` (`freezer.take_portions`, `plans._set_cooked_at`,
+  `shopping.archive_and_replace`), and only the request whose update changed a
+  row does what follows from it. `tests/integration/test_races.py` holds
+  requests at the worst moment, and runs against Postgres with
+  `RACES_DATABASE_URL`.
 - **Unit convention (Q2, amended by Q28), enforced in `services/units.py`.**
   Everything is stored metric (canonicalised to g/ml) or as a count of a
   singularised natural unit ("tin", "clove"). Spoons are accepted and stored as
@@ -294,7 +304,8 @@ instrumentation a new feature usually needs.
   a meal never empties a freezer. Every `POST /freezer` is a new batch, never a
   merge (two batches a month apart are two things to eat oldest-first); taking
   the last portion deletes the row, so the table is what is in the freezer and
-  nothing else. It touches neither the plan nor the shopping list: eating from
+  nothing else. A client changes a count with `/take` and `/add`, which are
+  relative; a PATCH of `portions` is a recount and overwrites. It touches neither the plan nor the shopping list: eating from
   the freezer is not a cooking.
   A meal can still be *made of* freezer portions (Q30, `meal_freezer_items`):
   the line copies the batch's label, its link is `SET NULL` when the batch is

@@ -2,6 +2,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 from sqlalchemy import event
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -67,6 +68,24 @@ def configure_sqlite_locking(async_engine: AsyncEngine) -> None:
         cursor.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.close()
+
+
+async def insert_if_absent(db: AsyncSession, model: type["Base"], **values: object) -> bool:
+    """Insert a row unless a unique constraint says it is already there, and
+    say which happened. For a check-then-insert that another request can win.
+
+    The database decides: on Postgres a row another transaction has inserted
+    but not committed is waited for, so on False a plain SELECT finds it. It is
+    not an IntegrityError caught in a savepoint, because there is then no error
+    to recover from, and because pysqlite opens no transaction for a savepoint:
+    releasing one that comes before the first write *commits* it, and with it
+    whatever the caller would have rolled back.
+
+    Column defaults apply; read the row back to get an object."""
+    await db.flush()  # a Core insert doesn't autoflush, and may point at a row that is only staged
+    dialect = postgresql if db.get_bind().dialect.name == "postgresql" else sqlite
+    result = await db.execute(dialect.insert(model.__table__).values(**values).on_conflict_do_nothing())
+    return result.rowcount == 1
 
 
 settings = get_settings()

@@ -1,7 +1,19 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, UniqueConstraint, Uuid
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    Uuid,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -40,9 +52,20 @@ class Supermarket(Base):
 
 
 class ShoppingList(Base):
-    """One live list per household (decision Q1), archived on completion."""
+    """One live list per household (decision Q1), archived on completion. The
+    index is what makes it one: without it two requests that both found none
+    made one each, and only the older was ever shown (#324)."""
 
     __tablename__ = "shopping_lists"
+    __table_args__ = (
+        Index(
+            "uq_shopping_lists_one_active",
+            "household_id",
+            unique=True,
+            postgresql_where=text("status = 'active'"),
+            sqlite_where=text("status = 'active'"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     household_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("households.id"))

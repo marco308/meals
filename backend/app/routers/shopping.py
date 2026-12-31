@@ -4,6 +4,7 @@ from datetime import datetime
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from pydantic import BaseModel
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.deps import CurrentUser, DbSession
 from app.models import ListItem, ShoppingList
@@ -13,6 +14,7 @@ from app.services.shopping import (
     add_adhoc_item,
     archive_and_replace,
     clear_basket,
+    find_replayed_add,
     get_active_list,
     get_list_full,
     needed_by_a_plan,
@@ -59,9 +61,18 @@ async def add_item(payload: AdhocItemIn, user: CurrentUser, db: DbSession, respo
     the call idempotent (safe retries, offline sync); a replayed id returns
     200 with the existing line, which is on an archived list if the shop was
     finished in between."""
-    active = await get_active_list(db, user.household_id)
-    item, created = await add_adhoc_item(db, user.household_id, active, payload)
-    await db.commit()
+    household_id = user.household_id  # read before a rollback can expire `user`
+    active = await get_active_list(db, household_id)
+    try:
+        item, created = await add_adhoc_item(db, household_id, active, payload)
+        await db.commit()
+    except IntegrityError:
+        # The same request, sent again while the first was still being answered.
+        await db.rollback()
+        replayed = await find_replayed_add(db, household_id, payload.id) if payload.id is not None else None
+        if replayed is None:
+            raise
+        item, created = replayed, False
     if not created:
         response.status_code = status.HTTP_200_OK
     result = await db.execute(select(ListItem).where(ListItem.id == item.id).execution_options(populate_existing=True))
@@ -111,7 +122,7 @@ async def archive_shopping_list(user: CurrentUser, db: DbSession) -> ArchiveOut:
     and start a fresh empty one. To keep what the shop didn't get, use
     POST /shopping-list/clear-basket instead."""
     active = await get_active_list(db, user.household_id)
-    fresh = await archive_and_replace(db, active)
+    fresh, _ = await archive_and_replace(db, active)
     await db.commit()
     return ArchiveOut(archived_list_id=active.id, new_list_id=fresh.id)
 
