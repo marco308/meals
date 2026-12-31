@@ -164,6 +164,8 @@ struct SupermarketsView: View {
             loaded = true
         } catch let error as APIError where error.isConnectivity {
             // Leave whatever was on screen; managing stores needs the server.
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             errorMessage = error.localizedDescription
         }

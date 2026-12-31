@@ -170,6 +170,8 @@ struct FreezerView: View {
             stock = try await session.api.freezer()
         } catch let error as APIError where error.isConnectivity {
             // Leave whatever was on screen; the freezer lives on the server.
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -344,6 +346,8 @@ struct AddToFreezerSheet: View {
                     meals = try await session.api.meals()
                     recipes = try await session.api.recipes(search: nil)
                     loaded = true
+                } catch is CancellationError {
+                    // The screen was left; there is nobody to tell.
                 } catch {
                     errorMessage = error.localizedDescription
                 }

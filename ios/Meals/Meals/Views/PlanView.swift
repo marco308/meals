@@ -323,6 +323,8 @@ struct PastPlanDetailView: View {
         .task {
             do {
                 plan = try await session.api.plan(id: summary.id)
+            } catch is CancellationError {
+                // The screen was left; there is nobody to tell.
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -442,12 +444,7 @@ struct AddMealSheet: View {
             List {
                 Section {
                     NavigationLink {
-                        MealEditorView { meal in
-                            Task {
-                                await store.addMeal(meal)
-                                dismiss()
-                            }
-                        }
+                        MealEditorView(mode: .createForPlan, onSaved: { _ in dismiss() })
                     } label: {
                         Label("Create a new meal", systemImage: "plus.circle.fill")
                             .fontWeight(.medium)

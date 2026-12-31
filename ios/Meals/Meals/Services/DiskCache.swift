@@ -45,7 +45,9 @@ extension APIError {
     /// Whether falling back to a cached copy is the right response — as
     /// opposed to a 4xx, which means the server answered and the answer was no.
     var isConnectivity: Bool {
-        if case .offline = self { return true }
-        return false
+        switch self {
+        case .offline, .unreachable: true
+        default: false
+        }
     }
 }

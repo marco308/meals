@@ -3,12 +3,12 @@ import SwiftUI
 struct RecipesView: View {
     @Environment(RecipeStore.self) private var store
     @Environment(PlanStore.self) private var planStore
-    @State private var search = ""
     @State private var showIngest = false
     @State private var pendingDelete: RecipeSummary?
     @State private var deleteError: String?
 
     var body: some View {
+        @Bindable var store = store
         NavigationStack {
             List {
                 ForEach(store.recipes) { recipe in
@@ -30,11 +30,11 @@ struct RecipesView: View {
                     // things and must never look the same (#33).
                     if store.isOffline {
                         ContentUnavailableView(
-                            "Offline",
+                            "Can't reach the server",
                             systemImage: "wifi.slash",
                             description: Text("No saved copy of the library yet — it'll be here once you've loaded it online.")
                         )
-                    } else if hasFilters || !search.isEmpty {
+                    } else if !store.query.isUnfiltered {
                         ContentUnavailableView(
                             "Nothing matches",
                             systemImage: "line.3.horizontal.decrease.circle",
@@ -58,22 +58,20 @@ struct RecipesView: View {
             .navigationDestination(for: UUID.self) { id in
                 RecipeDetailView(recipeId: id)
             }
-            .searchable(text: $search, prompt: "Search the library")
-            .onChange(of: search) { _, term in
-                Task { await store.refresh(search: term.isEmpty ? nil : term) }
-            }
+            .searchable(text: $store.query.search, prompt: "Search the library")
+            .onChange(of: store.query) { Task { await store.refresh() } }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        Picker("Sort", selection: sortBinding) {
+                        Picker("Sort", selection: $store.query.sort) {
                             ForEach(RecipeSort.allCases, id: \.self) { option in
                                 Text(option.label).tag(option)
                             }
                         }
                         Divider()
-                        Toggle("Under 30 min", isOn: under30Binding)
+                        Toggle("Under 30 min", isOn: $store.query.under30)
                         if !availableTags.isEmpty {
-                            Picker("Tag", selection: tagBinding) {
+                            Picker("Tag", selection: $store.query.tag) {
                                 Text("Any tag").tag(String?.none)
                                 ForEach(availableTags, id: \.self) { tag in
                                     Text(tag).tag(Optional(tag))
@@ -82,7 +80,7 @@ struct RecipesView: View {
                             .pickerStyle(.menu)
                         }
                     } label: {
-                        Image(systemName: hasFilters
+                        Image(systemName: store.query.hasFilters
                             ? "line.3.horizontal.decrease.circle.fill"
                             : "line.3.horizontal.decrease.circle")
                     }
@@ -117,48 +115,16 @@ struct RecipesView: View {
                 Text(deleteError ?? "")
             }
             .task { await store.refresh() }
-            .refreshable { await store.refresh(search: search.isEmpty ? nil : search) }
+            .refreshable { await store.refresh() }
         }
     }
-
-    private var sortBinding: Binding<RecipeSort> {
-        Binding(
-            get: { store.sort },
-            set: { option in
-                store.sort = option
-                Task { await store.refresh(search: search.isEmpty ? nil : search) }
-            }
-        )
-    }
-
-    private var hasFilters: Bool { store.under30 || store.tag != nil }
 
     /// Tags present in the current results, plus the active one so it can
     /// always be untoggled — same behaviour as the web app's tag chips.
     private var availableTags: [String] {
         var tags = Set(store.recipes.flatMap(\.tags))
-        if let active = store.tag { tags.insert(active) }
+        if let active = store.query.tag { tags.insert(active) }
         return tags.sorted()
-    }
-
-    private var under30Binding: Binding<Bool> {
-        Binding(
-            get: { store.under30 },
-            set: { on in
-                store.under30 = on
-                Task { await store.refresh(search: search.isEmpty ? nil : search) }
-            }
-        )
-    }
-
-    private var tagBinding: Binding<String?> {
-        Binding(
-            get: { store.tag },
-            set: { tag in
-                store.tag = tag
-                Task { await store.refresh(search: search.isEmpty ? nil : search) }
-            }
-        )
     }
 }
 
@@ -255,6 +221,8 @@ struct RecipeDetailView: View {
         .task(id: reloadKey) {
             do {
                 recipe = try await store.detail(id: recipeId)
+            } catch is CancellationError {
+                // The screen was left; there is nobody to tell.
             } catch {
                 errorMessage = error.localizedDescription
             }

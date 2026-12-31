@@ -5,8 +5,7 @@ import XCTest
 /// the places the shopping list is — the supermarket, and a kitchen with the
 /// worst signal in the house. A cold launch offline used to show an empty app.
 ///
-/// A URLProtocol that always fails stands in for "no signal"; APIClient maps
-/// any transport failure to `.offline`.
+/// A URLProtocol that always fails stands in for "no signal".
 final class AlwaysOfflineProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -14,6 +13,133 @@ final class AlwaysOfflineProtocol: URLProtocol {
         client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
     }
     override func stopLoading() {}
+}
+
+/// Fails every request with whatever URLSession error the test names.
+final class BrokenTransportProtocol: URLProtocol {
+    nonisolated(unsafe) static var code = URLError.Code.timedOut
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        client?.urlProtocol(self, didFailWithError: URLError(Self.code))
+    }
+    override func stopLoading() {}
+
+    static func client() -> APIClient {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [BrokenTransportProtocol.self]
+        return APIClient(
+            baseURL: URL(string: "https://meals.home.example")!, token: "meals_test-token",
+            session: URLSession(configuration: config)
+        )
+    }
+}
+
+/// #353: "You're offline" was the answer to every failure to connect, a bad
+/// certificate and a cancelled request included.
+@MainActor
+final class ConnectionErrorTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUp() {
+        super.setUp()
+        directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: directory)
+        super.tearDown()
+    }
+
+    private func failure(_ code: URLError.Code) async -> (any Error)? {
+        BrokenTransportProtocol.code = code
+        do {
+            _ = try await BrokenTransportProtocol.client().fetchAisles()
+            return nil
+        } catch {
+            return error
+        }
+    }
+
+    func testNoConnectionIsOffline() async {
+        for code in [URLError.Code.notConnectedToInternet, .networkConnectionLost, .dataNotAllowed,
+                     .internationalRoamingOff, .callIsActive] {
+            let error = await failure(code)
+            XCTAssertEqual(error as? APIError, .offline, "\(code)")
+        }
+    }
+
+    func testAServerThatCantBeReachedSaysWhichAndWhy() async {
+        let expected: [(URLError.Code, String)] = [
+            (.cannotFindHost, "Can't find meals.home.example"),
+            (.dnsLookupFailed, "Can't find meals.home.example"),
+            (.cannotConnectToHost, "Can't connect to meals.home.example"),
+            (.timedOut, "No answer from meals.home.example"),
+            (.serverCertificateUntrusted, "certificate"),
+            (.serverCertificateHasUnknownRoot, "certificate"),
+            (.serverCertificateHasBadDate, "out of date"),
+            (.serverCertificateNotYetValid, "out of date"),
+            (.secureConnectionFailed, "secure connection"),
+            (.appTransportSecurityRequiresSecureConnection, "https"),
+        ]
+        for (code, words) in expected {
+            let error = await failure(code) as? APIError
+            let message = error?.localizedDescription ?? ""
+            XCTAssertTrue(message.contains(words), "\(code): \(message)")
+            XCTAssertFalse(message.localizedCaseInsensitiveContains("offline"), "\(code): \(message)")
+            XCTAssertEqual(error?.isConnectivity, true, "\(code): a saved copy still stands in")
+        }
+    }
+
+    /// Q11: none of these is the API turning an op down.
+    func testNoConnectionErrorDropsAQueuedOp() async {
+        for code in [URLError.Code.cannotFindHost, .serverCertificateUntrusted, .timedOut, .cancelled,
+                     .badServerResponse, .notConnectedToInternet] {
+            guard let error = await failure(code) else { return XCTFail("\(code) didn't fail") }
+            XCTAssertEqual(
+                ShoppingListStore.verdict(for: error), .retryLater(offline: code == .notConnectedToInternet), "\(code)"
+            )
+        }
+    }
+
+    func testACancelledRequestIsACancellation() async {
+        let error = await failure(.cancelled)
+        XCTAssertTrue(error is CancellationError, "\(String(describing: error))")
+    }
+
+    func testLeavingAScreenShowsNoErrorAndDoesntLookOffline() async {
+        BrokenTransportProtocol.code = .cancelled
+        let plans = PlanStore(api: { BrokenTransportProtocol.client() }, directory: directory)
+        await plans.refresh()
+        await plans.loadMealLibrary()
+        await plans.loadHistory()
+        XCTAssertNil(plans.errorMessage)
+        XCTAssertFalse(plans.isOffline)
+
+        let recipes = RecipeStore(api: { BrokenTransportProtocol.client() }, directory: directory)
+        await recipes.refresh()
+        XCTAssertNil(recipes.errorMessage)
+        XCTAssertFalse(recipes.isOffline)
+    }
+
+    func testABadCertificateStillServesTheSavedPlan() async {
+        DiskCache<Plan>(directory: directory, filename: "plan-cache.json")
+            .save(Plan(id: UUID(), label: "w/c 20 July", status: "active", meals: []))
+        BrokenTransportProtocol.code = .serverCertificateUntrusted
+        let store = PlanStore(api: { BrokenTransportProtocol.client() }, directory: directory)
+        await store.refresh()
+        XCTAssertEqual(store.plan?.label, "w/c 20 July")
+        XCTAssertTrue(store.isOffline, "marked as a saved copy")
+        XCTAssertNil(store.errorMessage)
+    }
+
+    func testWithNothingSavedThePlanSaysWhatIsWrong() async {
+        BrokenTransportProtocol.code = .serverCertificateUntrusted
+        let store = PlanStore(api: { BrokenTransportProtocol.client() }, directory: directory)
+        await store.refresh()
+        XCTAssertTrue(store.errorMessage?.contains("certificate") == true, store.errorMessage ?? "nil")
+    }
 }
 
 @MainActor

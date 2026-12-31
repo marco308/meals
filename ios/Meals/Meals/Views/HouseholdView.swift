@@ -169,6 +169,8 @@ struct HouseholdView: View {
             // and means nothing to the person reading it.
             loaded = true
             errorMessage = "This server is too old to list who's in your household. Update the server to see it here."
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             loaded = true
             errorMessage = error.localizedDescription

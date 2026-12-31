@@ -58,7 +58,7 @@ struct IngredientsView: View {
             if loaded && items.isEmpty {
                 if isOffline {
                     ContentUnavailableView(
-                        "Offline",
+                        "Can't reach the server",
                         systemImage: "wifi.slash",
                         description: Text("The catalogue needs the server — it'll be here when you're back online.")
                     )
@@ -212,6 +212,8 @@ struct IngredientsView: View {
             guard ticket == fetchTicket else { return }
             loaded = true
             isOffline = true
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             guard ticket == fetchTicket else { return }
             actionError = error.localizedDescription
@@ -390,6 +392,8 @@ struct DuplicatesView: View {
         do {
             payload = try await session.api.ingredientDuplicates()
             keepers = [:]
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -519,6 +523,8 @@ struct MergeIntoSheet: View {
             let items = try await session.api.ingredients(search: search.trimmingCharacters(in: .whitespaces))
             results = items.filter { $0.id != source.id }
             loaded = true
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             errorMessage = error.localizedDescription
         }

@@ -109,6 +109,8 @@ struct APITokensView: View {
             tokens = try await session.api.apiTokens()
             loaded = true
             errorMessage = nil
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             errorMessage = error.localizedDescription
         }

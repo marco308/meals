@@ -285,6 +285,8 @@ struct InviteSheet: View {
         defer { isWorking = false }
         do {
             invite = try await session.api.createInvite()
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             errorMessage = error.localizedDescription
         }

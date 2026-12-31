@@ -298,6 +298,10 @@ instrumentation a new feature usually needs.
   and a 401 signs out and keeps it. The cache and queue are stamped with their
   owner (server origin, user, household) and follow `Session.onAccountChange`,
   which fires synchronously: another owner's queue is held back, never sent.
+  A cancelled request is a `CancellationError` (shown nowhere, op kept), and
+  `.unreachable` (DNS, TLS, refused, timed out) falls back to saved copies as
+  `.offline` does. No store exists until the keychain has answered
+  (`AppLaunch`): a phone not yet unlocked is not signed out.
   The token itself is bound to the server that issued it.
 - **Aisle order** (`services/aisles.py`) is the default shopping-list sort
   order and its emoji vocabulary is published in the skill. Keep the two in
