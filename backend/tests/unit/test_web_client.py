@@ -404,3 +404,12 @@ def test_a_meal_sends_portions_only_when_they_were_changed():
     assert "const rescaled = (entry) => entry.servings && entry.wanted !== entry.shown;" in source
     assert re.search(r"rescaled\(entry\)\s*\? \{ recipe_id: entry\.recipe_id, servings: entry\.wanted \}", source)
     assert "{ recipe_id: entry.recipe_id, scale: entry.scale }" in source
+
+
+# ── the demo link (#343) ──
+
+
+def test_a_demo_link_registers_nobody_on_an_ordinary_server():
+    demo = _block(WEB / "login.js", "export async function startDemo(button = null) {")
+    check, register = demo.find("if (!config?.demo_mode) {"), demo.find('api("/auth/register"')
+    assert -1 < check < register, "startDemo has to ask whether this is a demo server before it makes an account"
