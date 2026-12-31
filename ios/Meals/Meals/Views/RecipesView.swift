@@ -30,7 +30,7 @@ struct RecipesView: View {
                     // things and must never look the same (#33).
                     if store.isOffline {
                         ContentUnavailableView(
-                            "Offline",
+                            "Can't reach the server",
                             systemImage: "wifi.slash",
                             description: Text("No saved copy of the library yet — it'll be here once you've loaded it online.")
                         )
@@ -255,6 +255,8 @@ struct RecipeDetailView: View {
         .task(id: reloadKey) {
             do {
                 recipe = try await store.detail(id: recipeId)
+            } catch is CancellationError {
+                // The screen was left; there is nobody to tell.
             } catch {
                 errorMessage = error.localizedDescription
             }

@@ -323,6 +323,8 @@ struct PastPlanDetailView: View {
         .task {
             do {
                 plan = try await session.api.plan(id: summary.id)
+            } catch is CancellationError {
+                // The screen was left; there is nobody to tell.
             } catch {
                 errorMessage = error.localizedDescription
             }

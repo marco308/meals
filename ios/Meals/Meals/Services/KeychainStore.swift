@@ -16,10 +16,19 @@ enum StoredCredential: Equatable, Sendable {
     case legacy(token: String)
 }
 
+/// What the keychain answered. "Nothing there" and "can't say" are different
+/// answers: only the first means signed out (#353).
+enum CredentialLookup: Equatable, Sendable {
+    case found(StoredCredential)
+    case missing
+    /// Locked, or failing. There may well be a credential; ask again later.
+    case unavailable
+}
+
 /// Where the credential lives. The keychain in the app; memory in tests, so a
 /// test run never touches (or signs out) the simulator's real session.
 protocol CredentialStore: Sendable {
-    func load() -> StoredCredential?
+    func load() -> CredentialLookup
     func save(_ credential: Credential)
     func delete()
 }
@@ -51,7 +60,7 @@ struct KeychainStore: CredentialStore {
 
     /// The same item older builds wrote a bare token into, so an update finds
     /// it: JSON for anything saved since, the raw token for anything before.
-    func load() -> StoredCredential? {
+    func load() -> CredentialLookup {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
@@ -60,13 +69,25 @@ struct KeychainStore: CredentialStore {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data
-        else { return nil }
-        if let credential = try? JSONDecoder().decode(Credential.self, from: data) {
-            return .current(credential)
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return Self.lookup(status: status, data: result as? Data)
+    }
+
+    static func lookup(status: OSStatus, data: Data?) -> CredentialLookup {
+        switch status {
+        case errSecSuccess:
+            guard let data else { return .missing }
+            if let credential = try? JSONDecoder().decode(Credential.self, from: data) {
+                return .found(.current(credential))
+            }
+            return String(data: data, encoding: .utf8).map { .found(.legacy(token: $0)) } ?? .missing
+        // An unsigned build has no keychain at all, so nothing was ever saved.
+        case errSecItemNotFound, errSecMissingEntitlement:
+            return .missing
+        // `errSecInteractionNotAllowed` is the locked phone.
+        default:
+            return .unavailable
         }
-        return String(data: data, encoding: .utf8).map { .legacy(token: $0) }
     }
 
     func delete() {

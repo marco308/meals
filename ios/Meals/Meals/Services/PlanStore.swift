@@ -39,11 +39,13 @@ final class PlanStore {
             // Keep serving the cached plan; don't claim anything was saved —
             // only the shopping list can honestly promise a sync.
             isOffline = true
-            if plan == nil { errorMessage = "You're offline and there's no saved copy of the plan yet." }
+            if plan == nil { errorMessage = "\(error.localizedDescription) There's no saved copy of the plan yet." }
         } catch APIError.server(404, _) {
             plan = nil  // no active plan yet
             isOffline = false
             planCache.clear()
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -56,6 +58,8 @@ final class PlanStore {
             mealCache.save(mealLibrary)
         } catch let error as APIError where error.isConnectivity {
             isOffline = true
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -83,6 +87,8 @@ final class PlanStore {
     func loadHistory() async {
         do {
             history = try await api().plans()
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -312,6 +318,8 @@ final class RecipeStore {
             if (search == nil || search!.isEmpty) && tag == nil && !under30 { libraryCache.save(recipes) }
         } catch let error as APIError where error.isConnectivity {
             isOffline = true
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             errorMessage = error.localizedDescription
         }

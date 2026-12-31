@@ -140,7 +140,7 @@ struct OfflineBanner: View {
     let what: String
 
     var body: some View {
-        Label("Offline — showing the last saved \(what)", systemImage: "wifi.slash")
+        Label("Can't reach the server. Showing the last saved \(what).", systemImage: "wifi.slash")
             .font(.footnote)
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity)

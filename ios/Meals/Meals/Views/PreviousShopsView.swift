@@ -57,6 +57,8 @@ struct PreviousShopsView: View {
         do {
             lists = try await session.api.archivedLists()
             loaded = true
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             errorMessage = error.localizedDescription
         }

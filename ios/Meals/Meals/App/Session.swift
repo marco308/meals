@@ -139,10 +139,12 @@ final class Session {
 
     /// `appDataExisted` is whether this app's own files were already on the
     /// device at launch: how a token saved by an older build is told apart
-    /// from one left behind by a deleted copy of the app.
+    /// from one left behind by a deleted copy of the app. `stored` is what the
+    /// keychain answered, where the caller has already asked it.
     init(
         defaults: UserDefaults = .standard,
         credentials: any CredentialStore = KeychainStore(),
+        stored: CredentialLookup? = nil,
         appDataExisted: Bool = Session.appDataExists(),
         urlSession: URLSession = .shared
     ) {
@@ -153,7 +155,9 @@ final class Session {
         // UserDefaults, which is how the simulator gets pointed at a local API
         // without anyone typing into the field.
         serverURL = defaults.string(forKey: Self.serverURLKey) ?? AppLinks.defaultServerURL
-        credential = Self.loadCredential(from: credentials, serverURL: serverURL, trustingLegacy: appDataExisted)
+        credential = Self.credential(
+            from: stored ?? credentials.load(), in: credentials, serverURL: serverURL, trustingLegacy: appDataExisted
+        )
         observeUpgradeNotices()
     }
 
@@ -387,15 +391,16 @@ final class Session {
     /// the field) survived alongside it. When it didn't, the app was deleted
     /// and installed again: the keychain outlived the settings, nobody can say
     /// whose server the token is for, and it goes rather than be guessed at.
-    private static func loadCredential(
-        from store: any CredentialStore, serverURL: String, trustingLegacy: Bool
+    /// A keychain that couldn't answer leaves what it holds alone.
+    private static func credential(
+        from stored: CredentialLookup, in store: any CredentialStore, serverURL: String, trustingLegacy: Bool
     ) -> Credential? {
-        switch store.load() {
-        case nil:
+        switch stored {
+        case .missing, .unavailable:
             return nil
-        case .current(let credential)?:
+        case .found(.current(let credential)):
             return credential
-        case .legacy(let token)?:
+        case .found(.legacy(let token)):
             guard trustingLegacy, let origin = origin(of: serverURL) else {
                 store.delete()
                 return nil
