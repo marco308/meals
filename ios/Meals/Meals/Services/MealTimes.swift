@@ -126,6 +126,61 @@ enum MealTimePlanner {
     }
 }
 
+/// The meal times somebody swiped off the Lock Screen, kept so they stay off
+/// (#352). Written to disk, because the system stops listing a dismissed
+/// activity after a while, and the app may have been relaunched by then.
+struct MealTimeDismissals: Codable, Equatable, Sendable {
+    struct Dismissal: Codable, Equatable, Sendable {
+        let slot: String
+        let start: Date
+        let end: Date
+        let options: [String]
+    }
+
+    private(set) var dismissed: [Dismissal] = []
+    /// Activities this app took down itself. The system reports those as
+    /// dismissed too, and they say nothing about what anybody wants.
+    private(set) var endedHere: Set<String> = []
+
+    /// An activity the app is about to end.
+    mutating func willEnd(_ activityID: String) {
+        endedHere.insert(activityID)
+    }
+
+    /// An activity the system lists as dismissed.
+    mutating func note(_ activityID: String, _ dismissal: Dismissal) {
+        guard !endedHere.contains(activityID), !dismissed.contains(dismissal) else { return }
+        dismissed.append(dismissal)
+    }
+
+    /// Whether this is a meal time already waved away: the same hours, with
+    /// nothing on offer that wasn't there then. New hours or another meal are
+    /// news, and may show; cooking one of two options is not.
+    func covers(_ meal: PlannedMealTime) -> Bool {
+        dismissed.contains {
+            $0.slot == meal.time.rawValue && $0.start == meal.start && $0.end == meal.end
+                && Set(meal.options).isSubset(of: $0.options)
+        }
+    }
+
+    /// Forget what can't matter again: meal times that are over, and
+    /// activities the system has stopped listing.
+    mutating func prune(now: Date, listed: Set<String>) {
+        dismissed.removeAll { $0.end <= now }
+        endedHere.formIntersection(listed)
+    }
+
+    private static let key = "mealTimeDismissals"
+
+    static func load(from defaults: UserDefaults) -> MealTimeDismissals {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? Self()
+    }
+
+    func save(to defaults: UserDefaults) {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: Self.key) }
+    }
+}
+
 /// Puts each meal time on the Lock Screen as a Live Activity and keeps it true
 /// to the plan.
 ///
@@ -163,6 +218,9 @@ final class MealTimes {
     private let defaults: UserDefaults
     private let plan: @MainActor () -> Plan?
     private let signedIn: @MainActor () -> Bool
+    private var dismissals: MealTimeDismissals {
+        didSet { if dismissals != oldValue { dismissals.save(to: defaults) } }
+    }
     private var refreshing = false
     private var refreshAgain = false
 
@@ -174,6 +232,7 @@ final class MealTimes {
         self.defaults = defaults
         self.plan = plan
         self.signedIn = signedIn
+        dismissals = .load(from: defaults)
         if let data = defaults.data(forKey: Self.settingsKey),
             let saved = try? JSONDecoder().decode(MealTimeSettings.self, from: data)
         {
@@ -203,6 +262,7 @@ final class MealTimes {
     private func reconcile(now: Date) async {
         let wanted = signedIn() ? MealTimePlanner.planned(settings: settings, plan: plan(), now: now) : []
         var kept = Set<MealTime>()
+        dismissals.prune(now: now, listed: Set(Activity<MealTimeAttributes>.activities.map(\.id)))
 
         for activity in Activity<MealTimeAttributes>.activities {
             let attributes = activity.attributes
@@ -210,12 +270,19 @@ final class MealTimes {
                 $0.time.rawValue == attributes.slot && $0.start == attributes.startsAt && $0.end == attributes.endsAt
             }
             switch activity.activityState {
-            case .ended, .dismissed:
+            case .dismissed:
+                dismissals.note(activity.id, .init(
+                    slot: attributes.slot, start: attributes.startsAt, end: attributes.endsAt,
+                    options: activity.content.state.options
+                ))
+                continue
+            case .ended:
                 continue
             default:
                 break
             }
             guard let match, !kept.contains(match.time) else {
+                dismissals.willEnd(activity.id)
                 await activity.end(nil, dismissalPolicy: .immediate)
                 continue
             }
@@ -227,12 +294,13 @@ final class MealTimes {
             } else {
                 // Scheduled but not started: replace it rather than trust an
                 // update to reach something that isn't showing yet.
+                dismissals.willEnd(activity.id)
                 await activity.end(nil, dismissalPolicy: .immediate)
             }
         }
 
         guard systemAllowsActivities else { return }
-        for meal in wanted where !kept.contains(meal.time) {
+        for meal in wanted where !kept.contains(meal.time) && !dismissals.covers(meal) {
             request(meal, now: now)
         }
     }
