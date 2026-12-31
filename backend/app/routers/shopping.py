@@ -53,7 +53,9 @@ async def get_shopping_list(
 @router.post("/items", response_model=ListItemOut, status_code=status.HTTP_201_CREATED)
 async def add_item(payload: AdhocItemIn, user: CurrentUser, db: DbSession, response: Response) -> ListItemOut:
     """Fast ad-hoc add — the milk-is-out case. Merges into an existing line
-    when the ingredient and unit match. Supply a client-generated id to make
+    when the ingredient and unit match. The line always shows afterwards: it is
+    un-ticked, no longer 'already have it', and a staple is marked
+    staple_needed. Supply a client-generated id to make
     the call idempotent (safe retries, offline sync); a replayed id returns
     200 with the existing line."""
     active = await get_active_list(db, user.household_id)

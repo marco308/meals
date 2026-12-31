@@ -203,6 +203,38 @@ class TestAdhocItems:
         shopping = await get_list(auth_client)
         assert item_by_name(shopping, "milk")["quantity"] == 2000
 
+    async def test_adding_something_marked_already_have_shows_it_again(self, auth_client):
+        milk = (await auth_client.post("/shopping-list/items", json={"name": "milk"})).json()
+        path = f"/shopping-list/items/{milk['id']}"
+        await auth_client.patch(path, json={"excluded": True, "checked": True})
+
+        again = await auth_client.post("/shopping-list/items", json={"name": "milk"})
+        assert again.status_code == 201
+        assert (again.json()["id"], again.json()["excluded"], again.json()["checked"]) == (milk["id"], False, False)
+        assert again.json()["staple_needed"] is False  # milk is no staple here
+        assert item_by_name(await get_list(auth_client), "milk") is not None
+
+    async def test_adding_a_staple_says_it_is_needed(self, auth_client):
+        await auth_client.post("/ingredients", json={"name": "olive oil", "is_staple": True})
+        added = (await auth_client.post("/shopping-list/items", json={"name": "olive oil"})).json()
+        assert added["staple_needed"] is True
+        assert item_by_name(await get_list(auth_client), "olive oil") is not None
+
+        # Hidden again in the staples check, and then typed in again.
+        await auth_client.patch(f"/shopping-list/items/{added['id']}", json={"staple_needed": False})
+        assert item_by_name(await get_list(auth_client), "olive oil") is None
+        await auth_client.post("/shopping-list/items", json={"name": "olive oil"})
+        assert item_by_name(await get_list(auth_client), "olive oil") is not None
+
+    async def test_a_replayed_add_does_not_undo_what_was_done_since(self, auth_client):
+        payload = {"id": str(uuid.uuid4()), "name": "milk"}
+        await auth_client.post("/shopping-list/items", json=payload)
+        path = f"/shopping-list/items/{payload['id']}"
+        await auth_client.patch(path, json={"excluded": True, "checked": True})
+        replay = await auth_client.post("/shopping-list/items", json=payload)
+        assert replay.status_code == 200
+        assert (replay.json()["excluded"], replay.json()["checked"]) == (True, True)
+
     async def test_unit_mismatch_stays_separate_lines(self, auth_client, planned_week):
         """Exact-unit merging only: onions by weight and by count do not merge."""
         await auth_client.post("/shopping-list/items", json={"name": "onion", "quantity": 500, "unit": "g"})
@@ -285,7 +317,10 @@ class TestShoppingMode:
 class TestStaples:
     async def test_staples_hidden_by_default_revealed_on_demand(self, auth_client):
         await auth_client.post("/ingredients", json={"name": "olive oil", "is_staple": True})
-        await auth_client.post("/shopping-list/items", json={"name": "olive oil", "quantity": 500, "unit": "ml"})
+        # From a meal: typing a staple in by hand is saying it is needed.
+        meal = await create_meal(auth_client, loose_ingredients=[{"name": "olive oil"}])
+        plan = await create_plan(auth_client)
+        await auth_client.post(f"/plans/{plan['id']}/meals", json={"meal_id": meal["id"]})
         await auth_client.post("/shopping-list/items", json={"name": "milk", "quantity": 1, "unit": "l"})
 
         default_view = await get_list(auth_client)

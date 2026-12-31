@@ -181,8 +181,12 @@ async def add_adhoc_item(
         )
         db.add(item)
         await db.flush()
-    elif item.checked:
-        item.checked = False
+    # Typing it in says "I need this", which outranks whatever was hiding the
+    # line: a tick, an "already have it", or being a staple nobody marked as low.
+    item.checked = False
+    item.excluded = False
+    if ingredient.is_staple:
+        item.staple_needed = True
     db.add(
         ListItemSource(
             item_id=item.id,
