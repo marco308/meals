@@ -48,4 +48,14 @@ final class MealEditorFormTests: XCTestCase {
             MealEditorView.recipeOptions(for: meal, library: [pie]).count, 1, "and only once when it has"
         )
     }
+
+    /// #351: the Meals tab's editor promised to add the meal to the plan, and
+    /// didn't. The button says so exactly where saving does it.
+    func testTheButtonPromisesThePlanOnlyWhereSavingAddsToIt() throws {
+        for mode in [MealEditorView.Mode.create, .createForPlan, .edit(try meal())] {
+            XCTAssertEqual(mode.saveLabel.contains("plan"), mode.addsToPlan, mode.saveLabel)
+        }
+        XCTAssertTrue(MealEditorView.Mode.createForPlan.addsToPlan)
+        XCTAssertEqual(MealEditorView(onSaved: { _ in }).mode, .create, "the Meals tab's")
+    }
 }

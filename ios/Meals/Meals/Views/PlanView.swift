@@ -444,12 +444,7 @@ struct AddMealSheet: View {
             List {
                 Section {
                     NavigationLink {
-                        MealEditorView { meal in
-                            Task {
-                                await store.addMeal(meal)
-                                dismiss()
-                            }
-                        }
+                        MealEditorView(mode: .createForPlan, onSaved: { _ in dismiss() })
                     } label: {
                         Label("Create a new meal", systemImage: "plus.circle.fill")
                             .fontWeight(.medium)

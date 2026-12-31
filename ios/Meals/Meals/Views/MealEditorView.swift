@@ -12,11 +12,22 @@ import SwiftUI
 struct MealEditorView: View {
     enum Mode: Equatable {
         case create
+        /// Opened from the plan's own "add a meal": the new meal goes on it.
+        case createForPlan
         case edit(Meal)
 
         var meal: Meal? {
             if case .edit(let meal) = self { return meal }
             return nil
+        }
+
+        var addsToPlan: Bool { self == .createForPlan }
+
+        /// What the button says is what `save()` does, wherever the editor
+        /// was opened from (#351).
+        var saveLabel: String {
+            if meal != nil { return "Save changes" }
+            return addsToPlan ? "Create and add to plan" : "Create meal"
         }
     }
 
@@ -25,7 +36,8 @@ struct MealEditorView: View {
     @Environment(ShoppingListStore.self) private var listStore
 
     var mode: Mode = .create
-    /// Called with the saved meal so the presenter can add-to-plan and dismiss.
+    /// Called with the saved meal (already on the plan, for `.createForPlan`)
+    /// so the presenter can dismiss.
     let onSaved: (Meal) -> Void
     /// Supplied by a presenter that shows this in a sheet: the editor owns
     /// Cancel so it can warn before throwing away unsaved edits (#31).
@@ -272,7 +284,7 @@ struct MealEditorView: View {
                     if isSaving {
                         ProgressView().frame(maxWidth: .infinity)
                     } else {
-                        Text(isEditing ? "Save changes" : "Create and add to plan")
+                        Text(mode.saveLabel)
                             .frame(maxWidth: .infinity)
                             .fontWeight(.semibold)
                     }
@@ -411,6 +423,10 @@ struct MealEditorView: View {
                     scales: scales,
                     looseIngredients: looseLines
                 )
+                // The meal exists whether or not this lands, so the editor
+                // closes either way: saving again would make a second one. The
+                // Plan tab underneath says what went wrong.
+                if let saved, mode.addsToPlan { await planStore.addMeal(saved) }
             }
             if let saved {
                 onSaved(saved)
