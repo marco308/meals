@@ -45,7 +45,77 @@ export function render(root, template) {
   root.innerHTML = template instanceof Raw ? template.value : String(template);
 }
 
+// ── pages ────────────────────────────────────────────────────────────
+
+// Wraps a page's renderer, so a slow or failed load can't leave the wrong
+// thing on screen (#339, #340). Every load draws into an element of its own,
+// swapped in as it starts: once a newer load of the page, or another page, has
+// taken the place, that element is out of the document and whatever arrives
+// late is drawn where nobody sees it. `root.isConnected` is therefore the
+// question "is this still the page on screen", for the few things a page does
+// outside its own element. A load that fails says so, with a way to try again.
+const hosts = new WeakMap();
+
+export function page(draw) {
+  return async function load(root, ...args) {
+    // A page redrawing itself passes the element it was given, which an even
+    // later redraw may have replaced: what counts is the place they share.
+    const host = hosts.get(root) ?? root;
+    if (!host.isConnected) return;
+    const fresh = document.createElement("div");
+    hosts.set(fresh, host);
+    host.replaceChildren(fresh);
+    try {
+      await draw(fresh, ...args);
+    } catch (error) {
+      if (!fresh.isConnected) return;
+      loadError(fresh, error, () => load(fresh, ...args));
+      if (error.status === 401) toast(error.detail, "error"); // the sign-in page is about to replace this one
+    }
+  };
+}
+
+/** What stands where something should have loaded: the reason, and a retry. */
+export function loadError(container, error, retry) {
+  render(container, html`
+    <div class="empty" role="alert">
+      <span class="e-emoji" aria-hidden="true">🫙</span>
+      <h2>That didn't load</h2>
+      <p>${error.detail || error.message}</p>
+      <button type="button" class="btn" data-retry>Try again</button>
+    </div>
+  `);
+  container.querySelector("[data-retry]").onclick = retry;
+}
+
 // ── small utilities ──────────────────────────────────────────────────
+
+// The one way a button does something that can fail (#340): it can't be
+// pressed twice while the work is under way, and an error is shown rather than
+// swallowed. A form passes its submit button.
+export async function action(button, work) {
+  if (button.disabled) return;
+  const focused = document.activeElement === button;
+  button.disabled = true;
+  try {
+    await work();
+  } catch (error) {
+    toast(error.detail || error.message, "error");
+  } finally {
+    button.disabled = false;
+    // Disabling a button drops the focus it had; a keyboard needs it back.
+    if (focused && document.activeElement === document.body) button.focus();
+  }
+}
+
+/** `action` for a form: `work` gets what was filled in, and the submit button
+ *  is the one held down, which stops Enter submitting twice as well. */
+export function onSubmit(form, work) {
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    action(form.querySelector('[type="submit"]'), () => work(new FormData(form)));
+  };
+}
 
 export function debounce(fn, ms = 250) {
   let timer;
@@ -102,19 +172,28 @@ export function toast(message, kind = "") {
 
 // ── dialogs ──────────────────────────────────────────────────────────
 
-export function openDialog(template) {
+// `onClose` runs once however the dialog goes away: a button, Escape, a click
+// on the backdrop, or code calling close().
+export function openDialog(template, { onClose } = {}) {
   const dialog = document.createElement("dialog");
   render(dialog, template);
   document.body.append(dialog);
   // Nothing here may depend on the dialog 'close' *event* — some embedded
   // browsers never deliver it (found the hard way: confirms hung forever).
   // close() is patched to also remove the element, and Escape (the 'cancel'
-  // event) is routed through the same path.
+  // event) is routed through the same path. The event is still listened to
+  // where it does come, because a browser may close a dialog without asking
+  // (a second Escape in a row); nothing waits on it.
   const nativeClose = dialog.close.bind(dialog);
+  let closed = false;
   dialog.close = (value) => {
+    if (closed) return;
+    closed = true;
     nativeClose(value);
     dialog.remove();
+    onClose?.();
   };
+  dialog.addEventListener("close", () => dialog.close());
   dialog.addEventListener("cancel", (event) => {
     event.preventDefault();
     dialog.close();
@@ -126,8 +205,12 @@ export function openDialog(template) {
   return dialog;
 }
 
+// Both questions below settle as the dialog closes, whatever closed it, with
+// Cancel's answer unless a button gave another. Settling on the buttons and
+// Escape alone left a click on the backdrop waiting for ever (#341).
 export function confirmDialog({ title, body, confirmLabel = "Confirm", danger = false }) {
   return new Promise((resolve) => {
+    let answer = false;
     const dialog = openDialog(html`
       <h2>${title}</h2>
       <p>${body}</p>
@@ -135,21 +218,20 @@ export function confirmDialog({ title, body, confirmLabel = "Confirm", danger = 
         <button class="btn ghost" data-x="cancel">Cancel</button>
         <button class="btn ${danger ? "danger" : ""}" data-x="ok">${confirmLabel}</button>
       </div>
-    `);
-    const settle = (value) => {
-      resolve(value);
+    `, { onClose: () => resolve(answer) });
+    dialog.querySelector('[data-x="ok"]').onclick = () => {
+      answer = true;
       dialog.close();
     };
-    dialog.querySelector('[data-x="ok"]').onclick = () => settle(true);
-    dialog.querySelector('[data-x="cancel"]').onclick = () => settle(false);
-    dialog.addEventListener("cancel", () => resolve(false)); // Escape
+    dialog.querySelector('[data-x="cancel"]').onclick = () => dialog.close();
   });
 }
 
 /** A question with more than one yes. Resolves to the chosen `value`, or null
- *  for Cancel and Escape. `choices` run left to right; the last is the default. */
+ *  if it is dismissed. `choices` run left to right; the last is the default. */
 export function chooseDialog({ title, body, choices }) {
   return new Promise((resolve) => {
+    let answer = null;
     const dialog = openDialog(html`
       <h2>${title}</h2>
       <p>${body}</p>
@@ -160,17 +242,49 @@ export function chooseDialog({ title, body, choices }) {
             html`<button class="btn ${i < choices.length - 1 ? "ghost" : ""}" data-choice="${i}">${choice.label}</button>`,
         )}
       </div>
-    `);
-    const settle = (value) => {
-      resolve(value);
-      dialog.close();
-    };
+    `, { onClose: () => resolve(answer) });
     for (const button of dialog.querySelectorAll("[data-choice]")) {
-      button.onclick = () => settle(choices[Number(button.dataset.choice)].value);
+      button.onclick = () => {
+        answer = choices[Number(button.dataset.choice)].value;
+        dialog.close();
+      };
     }
-    dialog.querySelector('[data-x="cancel"]').onclick = () => settle(null);
-    dialog.addEventListener("cancel", () => resolve(null)); // Escape
+    dialog.querySelector('[data-x="cancel"]').onclick = () => dialog.close();
   });
+}
+
+// ── search pickers ───────────────────────────────────────────────────
+
+// A search box over a list to pick from. `find` turns what is typed into rows
+// and `draw` puts them in `results`; only the newest search is ever drawn, so
+// a slow reply can't replace the one after it (#339). Enter searches at once,
+// and never submits a form the box happens to sit in (#341). Returns the
+// search itself, for the first fill and to redraw after a pick.
+export function searchPicker({ input, results, find, draw }) {
+  let seq = 0;
+  const search = async () => {
+    const ticket = ++seq;
+    try {
+      const rows = await find(input.value.trim());
+      if (ticket === seq) draw(rows);
+    } catch (error) {
+      if (ticket !== seq) return;
+      render(results, html`
+        <li>
+          <div class="p-main"><div class="p-sub">${error.detail || error.message}</div></div>
+          <button type="button" class="btn small" data-retry>Try again</button>
+        </li>
+      `);
+      results.querySelector("[data-retry]").onclick = search;
+    }
+  };
+  input.oninput = debounce(search, 220);
+  input.onkeydown = (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    search();
+  };
+  return search;
 }
 
 export const skeleton = () => html`

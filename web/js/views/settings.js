@@ -23,10 +23,10 @@
 // where they left off when it comes back (sso.js `after`).
 
 import { aisles, api, download, invalidateAisles, session } from "../api.js";
-import { confirmDialog, fmtDate, fmtRel, html, openDialog, parseUtc, render, skeleton, toast } from "../dom.js";
+import { action, confirmDialog, fmtDate, fmtRel, html, onSubmit, openDialog, page, parseUtc, render, skeleton, toast } from "../dom.js";
 import { goToProvider, takeAfter } from "../sso.js";
 
-export async function renderSettings(root) {
+export const renderSettings = page(async (root) => {
   render(root, skeleton());
   const [user, household, invites, tokens, markets, allowances, subscription, printer, helper, sso] = await Promise.all([
     api("/auth/me"),
@@ -43,6 +43,7 @@ export async function renderSettings(root) {
     // 404 on a server with no identity provider: no card, nothing to link.
     api("/auth/oidc").catch(() => null),
   ]);
+  if (!root.isConnected) return; // left while it loaded: `takeAfter` below may open a dialog
   session.saveUser(user);
   // Absent from a server that predates Q33, where every account has one.
   const hasPassword = user.has_password !== false;
@@ -270,39 +271,36 @@ export async function renderSettings(root) {
     </div>
   `);
 
-  root.querySelector("[data-verify]")?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    try {
-      const code = new FormData(event.target).get("code").trim();
-      session.saveUser(await api("/auth/verify-email", { method: "POST", body: { code } }));
-      toast("Email address confirmed.", "ok");
-      renderSettings(root);
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    }
+  // Half of these cards are only there sometimes, so both of these do nothing
+  // when theirs isn't.
+  const onClick = (selector, work) => {
+    const button = root.querySelector(selector);
+    if (button) button.onclick = () => action(button, work);
+  };
+  const onForm = (selector, work) => {
+    const form = root.querySelector(selector);
+    if (form) onSubmit(form, work);
+  };
+
+  onForm("[data-verify]", async (data) => {
+    const code = data.get("code").trim();
+    session.saveUser(await api("/auth/verify-email", { method: "POST", body: { code } }));
+    toast("Email address confirmed.", "ok");
+    renderSettings(root);
   });
-  root.querySelector("[data-resend]")?.addEventListener("click", async () => {
-    try {
-      const accepted = await api("/auth/verify-email/resend", { method: "POST" });
-      toast(accepted.detail, "ok");
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    }
+  onClick("[data-resend]", async () => {
+    const accepted = await api("/auth/verify-email/resend", { method: "POST" });
+    toast(accepted.detail, "ok");
   });
 
-  root.querySelector("[data-printer]")?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const token = new FormData(event.target).get("token").trim();
+  onForm("[data-printer]", async (data) => {
+    const token = data.get("token").trim();
     if (!token) return;
-    try {
-      await api("/household/label-printer", { method: "PUT", body: { token } });
-      toast("🏷️ Label printer saved. The freezer page has a label button on every batch now.", "ok");
-      renderSettings(root);
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    }
+    await api("/household/label-printer", { method: "PUT", body: { token } });
+    toast("🏷️ Label printer saved. The freezer page has a label button on every batch now.", "ok");
+    renderSettings(root);
   });
-  root.querySelector("[data-printer-forget]")?.addEventListener("click", async () => {
+  onClick("[data-printer-forget]", async () => {
     const ok = await confirmDialog({
       title: "Forget the label printer?",
       body: "The label buttons go from the freezer page until a token is pasted here again.",
@@ -313,21 +311,15 @@ export async function renderSettings(root) {
     await api("/household/label-printer", { method: "DELETE" });
     renderSettings(root);
   });
-  root.querySelector("[data-assistant]")?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const data = new FormData(event.target);
+  onForm("[data-assistant]", async (data) => {
     const body = {
       url: data.get("url").trim(),
       token: data.get("token").trim(),
       auto_prepare: data.get("auto_prepare") === "on",
     };
-    try {
-      await api("/household/assistant", { method: "PUT", body });
-      toast("✨ Assistant saved. Cook mode can ask it to write a recipe's steps now.", "ok");
-      renderSettings(root);
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    }
+    await api("/household/assistant", { method: "PUT", body });
+    toast("✨ Assistant saved. Cook mode can ask it to write a recipe's steps now.", "ok");
+    renderSettings(root);
   });
   root.querySelector("[data-assistant-auto]")?.addEventListener("change", async (event) => {
     try {
@@ -338,7 +330,7 @@ export async function renderSettings(root) {
       toast(error.detail || error.message, "error");
     }
   });
-  root.querySelector("[data-assistant-forget]")?.addEventListener("click", async () => {
+  onClick("[data-assistant-forget]", async () => {
     const ok = await confirmDialog({
       title: "Forget your assistant?",
       body: "Cook mode stops asking it. Steps it has already written stay.",
@@ -356,7 +348,7 @@ export async function renderSettings(root) {
   root.querySelector("[data-hand-over]")?.addEventListener("click", () => handOverDialog(root, household, user));
 
   for (const button of root.querySelectorAll("[data-remove-member]")) {
-    button.onclick = async () => {
+    button.onclick = () => action(button, async () => {
       const member = household.members.find((m) => m.id === button.dataset.removeMember);
       const you = member.id === user.id;
       const ok = await confirmDialog({
@@ -381,17 +373,11 @@ export async function renderSettings(root) {
         toast(error.detail || error.message, "error");
       }
       renderSettings(root);
-    };
+    });
   }
 
-  root.querySelector("[data-invite]")?.addEventListener("click", async () => {
-    let invite;
-    try {
-      invite = await api("/auth/invites", { method: "POST", body: { expires_in_days: 7 } });
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-      return;
-    }
+  onClick("[data-invite]", async () => {
+    const invite = await api("/auth/invites", { method: "POST", body: { expires_in_days: 7 } });
     revealDialog(
       "Invite code",
       invite.code,
@@ -401,11 +387,11 @@ export async function renderSettings(root) {
   });
 
   for (const button of root.querySelectorAll("[data-revoke]")) {
-    button.onclick = async () => {
+    button.onclick = () => action(button, async () => {
       await api(`/auth/invites/${button.dataset.revoke}`, { method: "DELETE" });
       toast("Invite revoked.", "ok");
       renderSettings(root);
-    };
+    });
   }
 
   const activeMarketId = markets.find((m) => m.is_active)?.id || "";
@@ -442,7 +428,7 @@ export async function renderSettings(root) {
   }
 
   for (const button of root.querySelectorAll("[data-del-market]")) {
-    button.onclick = async () => {
+    button.onclick = () => action(button, async () => {
       const market = markets.find((m) => m.id === button.dataset.delMarket);
       const ok = await confirmDialog({
         title: `Delete ${market.name}?`,
@@ -457,13 +443,13 @@ export async function renderSettings(root) {
       invalidateAisles();
       toast(`${market.name} deleted.`, "ok");
       renderSettings(root);
-    };
+    });
   }
 
   root.querySelector("[data-token]").onclick = () => tokenDialog(root);
 
   for (const button of root.querySelectorAll("[data-revoke-token]")) {
-    button.onclick = async () => {
+    button.onclick = () => action(button, async () => {
       const ok = await confirmDialog({
         title: "Revoke this token?",
         body: "Whatever AI client holds it stops working immediately.",
@@ -474,24 +460,21 @@ export async function renderSettings(root) {
       await api(`/auth/tokens/${button.dataset.revokeToken}`, { method: "DELETE" });
       toast("Token revoked.", "ok");
       renderSettings(root);
-    };
+    });
   }
 
-  root.querySelector("[data-password]").onsubmit = async (event) => {
-    event.preventDefault();
-    const data = Object.fromEntries(new FormData(event.target));
+  onForm("[data-password]", async (data) => {
     try {
-      const auth = await api("/auth/password", { method: "POST", body: data });
+      const auth = await api("/auth/password", { method: "POST", body: Object.fromEntries(data) });
       session.save(auth); // the fresh token replaces the one just revoked
       toast(hasPassword ? "Password changed — this device stays signed in." : "Password set.", "ok");
       renderSettings(root);
     } catch (error) {
       // Typed again after the trip rather than carried through it: a
       // password has no business in sessionStorage.
-      if (await offerProvider(error, user, sso, "password")) return;
-      toast(error.detail || error.message, "error");
+      if (!(await offerProvider(error, user, sso, "password"))) throw error;
     }
-  };
+  });
 
   root.querySelector("[data-sso-link]")?.addEventListener("click", async () => {
     try {
@@ -500,7 +483,7 @@ export async function renderSettings(root) {
       toast(error.detail || error.message, "error");
     }
   });
-  root.querySelector("[data-sso-unlink]")?.addEventListener("click", async () => {
+  onClick("[data-sso-unlink]", async () => {
     const ok = await confirmDialog({
       title: `Unlink ${sso.provider_name}?`,
       body: "You'll sign in with your email and password only. You can link it again at any time.",
@@ -508,13 +491,9 @@ export async function renderSettings(root) {
       danger: true,
     });
     if (!ok) return;
-    try {
-      await api("/auth/oidc/link", { method: "DELETE" });
-      toast(`${sso.provider_name} is unlinked.`, "ok");
-      renderSettings(root);
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    }
+    await api("/auth/oidc/link", { method: "DELETE" });
+    toast(`${sso.provider_name} is unlinked.`, "ok");
+    renderSettings(root);
   });
 
   // Back from signing in again: carry on with what sent us there.
@@ -564,21 +543,13 @@ export async function renderSettings(root) {
     };
   }
 
-  root.querySelector("[data-export]").onclick = async (event) => {
-    const button = event.currentTarget;
-    button.disabled = true;
-    try {
-      await download("/household/export");
-      toast("Your household is on its way to your downloads.", "ok");
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    } finally {
-      button.disabled = false;
-    }
-  };
+  onClick("[data-export]", async () => {
+    await download("/household/export");
+    toast("Your household is on its way to your downloads.", "ok");
+  });
 
   root.querySelector("[data-delete-account]").onclick = () => deleteAccountDialog(user, sso);
-}
+});
 
 // ── the subscription ─────────────────────────────────────────────────────
 //
@@ -766,22 +737,18 @@ function addMarketDialog(root) {
     </form>
   `);
   dialog.querySelector("[data-x]").onclick = () => dialog.close();
-  dialog.querySelector("[data-f]").onsubmit = async (event) => {
-    event.preventDefault();
-    const name = new FormData(event.target).get("name").trim();
+  onSubmit(dialog.querySelector("[data-f]"), async (data) => {
+    const name = data.get("name").trim();
     if (!name) return;
-    try {
-      const market = await api("/supermarkets", { method: "POST", body: { name } });
-      dialog.close();
-      orderDialog(root, market); // straight into arranging the walk
-    } catch (error) {
-      toast(error.detail || error.message, "error"); // e.g. the duplicate-name 409
-    }
-  };
+    const market = await api("/supermarkets", { method: "POST", body: { name } }); // a duplicate name is a 409
+    dialog.close();
+    orderDialog(root, market); // straight into arranging the walk
+  });
 }
 
 async function orderDialog(root, market) {
   const labels = new Map((await aisles()).map((a) => [a.emoji, a.label]));
+  if (!root.isConnected) return; // left Settings while they loaded
   const order = [...market.aisle_order];
   const dialog = openDialog(html`
     <h2>${market.name} — aisle order</h2>
@@ -831,17 +798,14 @@ async function orderDialog(root, market) {
   draw();
 
   dialog.querySelector("[data-x]").onclick = () => dialog.close();
-  dialog.querySelector("[data-save]").onclick = async () => {
-    try {
-      await api(`/supermarkets/${market.id}`, { method: "PATCH", body: { aisle_order: order } });
-      invalidateAisles();
-      dialog.close();
-      toast(`${market.name}'s aisle order saved.`, "ok");
-      renderSettings(root);
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    }
-  };
+  const save = dialog.querySelector("[data-save]");
+  save.onclick = () => action(save, async () => {
+    await api(`/supermarkets/${market.id}`, { method: "PATCH", body: { aisle_order: order } });
+    invalidateAisles();
+    dialog.close();
+    toast(`${market.name}'s aisle order saved.`, "ok");
+    renderSettings(root);
+  });
 }
 
 // Where the store is (Q26), so a phone standing in it can sort by its walk.
@@ -920,19 +884,14 @@ function renameMarketDialog(root, market) {
     </form>
   `);
   dialog.querySelector("[data-x]").onclick = () => dialog.close();
-  dialog.querySelector("[data-f]").onsubmit = async (event) => {
-    event.preventDefault();
-    const name = new FormData(event.target).get("name").trim();
+  onSubmit(dialog.querySelector("[data-f]"), async (data) => {
+    const name = data.get("name").trim();
     if (!name) return;
-    try {
-      await api(`/supermarkets/${market.id}`, { method: "PATCH", body: { name } });
-      dialog.close();
-      toast("Renamed.", "ok");
-      renderSettings(root);
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    }
-  };
+    await api(`/supermarkets/${market.id}`, { method: "PATCH", body: { name } });
+    dialog.close();
+    toast("Renamed.", "ok");
+    renderSettings(root);
+  });
 }
 
 function memberAction(member, user, youLead) {
@@ -957,19 +916,14 @@ function renameHouseholdDialog(root, household) {
     </form>
   `);
   dialog.querySelector("[data-x]").onclick = () => dialog.close();
-  dialog.querySelector("[data-f]").onsubmit = async (event) => {
-    event.preventDefault();
-    const name = new FormData(event.target).get("name").trim();
+  onSubmit(dialog.querySelector("[data-f]"), async (data) => {
+    const name = data.get("name").trim();
     if (!name) return;
-    try {
-      await api("/auth/household", { method: "PATCH", body: { name } });
-      dialog.close();
-      toast("Renamed.", "ok");
-      renderSettings(root);
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    }
-  };
+    await api("/auth/household", { method: "PATCH", body: { name } });
+    dialog.close();
+    toast("Renamed.", "ok");
+    renderSettings(root);
+  });
 }
 
 function handOverDialog(root, household, user) {
@@ -993,18 +947,12 @@ function handOverDialog(root, household, user) {
     </form>
   `);
   dialog.querySelector("[data-x]").onclick = () => dialog.close();
-  dialog.querySelector("[data-f]").onsubmit = async (event) => {
-    event.preventDefault();
-    const leadUserId = new FormData(event.target).get("lead_user_id");
-    try {
-      await api("/auth/household", { method: "PATCH", body: { lead_user_id: leadUserId } });
-      dialog.close();
-      toast("Handed over.", "ok");
-      renderSettings(root);
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    }
-  };
+  onSubmit(dialog.querySelector("[data-f]"), async (data) => {
+    await api("/auth/household", { method: "PATCH", body: { lead_user_id: data.get("lead_user_id") } });
+    dialog.close();
+    toast("Handed over.", "ok");
+    renderSettings(root);
+  });
 }
 
 function joinHouseholdDialog(root, household, user, sso) {
@@ -1037,9 +985,7 @@ function joinHouseholdDialog(root, household, user, sso) {
     </form>
   `);
   dialog.querySelector("[data-x]").onclick = () => dialog.close();
-  dialog.querySelector("[data-f]").onsubmit = async (event) => {
-    event.preventDefault();
-    const form = new FormData(event.target);
+  onSubmit(dialog.querySelector("[data-f]"), async (form) => {
     const code = form.get("code").trim();
     if (!code) return;
     // Left out of the JSON entirely (undefined) when nobody was asked for it.
@@ -1068,10 +1014,9 @@ function joinHouseholdDialog(root, household, user, sso) {
       location.hash = "#/plan";
       location.reload();
     } catch (error) {
-      if (await offerProvider(error, user, sso, "join")) return;
-      toast(error.detail || error.message, "error");
+      if (!(await offerProvider(error, user, sso, "join"))) throw error;
     }
-  };
+  });
 }
 
 // When the server says a passwordless account has to sign in again (403 from
@@ -1160,20 +1105,14 @@ function tokenDialog(root) {
     </form>
   `);
   dialog.querySelector("[data-x]").onclick = () => dialog.close();
-  dialog.querySelector("[data-f]").onsubmit = async (event) => {
-    event.preventDefault();
-    const data = new FormData(event.target);
+  onSubmit(dialog.querySelector("[data-f]"), async (data) => {
     const body = { label: data.get("label").trim() };
     if (data.get("expires_in_days")) body.expires_in_days = Number(data.get("expires_in_days"));
-    try {
-      const token = await api("/auth/tokens", { method: "POST", body });
-      dialog.close();
-      revealDialog("API token", token.token, "Give it to your assistant as a Bearer token.");
-      renderSettings(root);
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    }
-  };
+    const token = await api("/auth/tokens", { method: "POST", body });
+    dialog.close();
+    revealDialog("API token", token.token, "Give it to your assistant as a Bearer token.");
+    renderSettings(root);
+  });
 }
 
 function verifySection(user) {
@@ -1223,12 +1162,11 @@ function deleteAccountDialog(user, sso) {
     </form>
   `);
   dialog.querySelector("[data-x]").onclick = () => dialog.close();
-  dialog.querySelector("[data-f]").onsubmit = async (event) => {
-    event.preventDefault();
+  onSubmit(dialog.querySelector("[data-f]"), async (data) => {
     try {
       const result = await api("/auth/me", {
         method: "DELETE",
-        body: askPassword ? { password: new FormData(event.target).get("password") } : {},
+        body: askPassword ? { password: data.get("password") } : {},
       });
       dialog.close();
       session.clear();
@@ -1236,10 +1174,9 @@ function deleteAccountDialog(user, sso) {
       window.location.hash = "#/login";
     } catch (error) {
       if (!askPassword) dialog.close();
-      if (await offerProvider(error, user, sso, "delete")) return;
-      toast(error.detail || error.message, "error");
+      if (!(await offerProvider(error, user, sso, "delete"))) throw error;
     }
-  };
+  });
 }
 
 // Freezer labels. Only on a server with a label service at all, which is the

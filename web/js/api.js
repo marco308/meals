@@ -66,6 +66,16 @@ function headers(extra) {
   return out;
 }
 
+// No answer at all: the browser's own words for it ("Failed to fetch", "Load
+// failed") mean nothing to anybody, and every error here is shown to somebody.
+async function reach(url, options) {
+  try {
+    return await fetch(url, options);
+  } catch {
+    throw new ApiError(0, "Couldn't reach the server. Check your connection and try again.");
+  }
+}
+
 export async function api(path, { method = "GET", body, query } = {}) {
   const url = new URL(".." + path, window.location.href);
   for (const [key, value] of Object.entries(query || {})) {
@@ -74,7 +84,7 @@ export async function api(path, { method = "GET", body, query } = {}) {
 
   const requestHeaders = headers(body === undefined ? {} : { "Content-Type": "application/json" });
 
-  const response = await fetch(url, {
+  const response = await reach(url, {
     method,
     headers: requestHeaders,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -108,7 +118,7 @@ export async function api(path, { method = "GET", body, query } = {}) {
 // own link. The CSP needs no `blob:` source for that — a download is not a
 // fetch — and `connect-src 'self'` already covers the request itself.
 export async function download(path) {
-  const response = await fetch(new URL(".." + path, window.location.href), { headers: headers() });
+  const response = await reach(new URL(".." + path, window.location.href), { headers: headers() });
 
   if (!response.ok) {
     const data = await response.json().catch(() => null);

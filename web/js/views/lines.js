@@ -99,6 +99,14 @@ export function linesEditor(container, initial = [], { reorder = false } = {}) {
               }
             }
           };
+        } else {
+          // Enter moves along the row. Left alone it submits the whole form,
+          // halfway through writing an ingredient (#341).
+          input.onkeydown = (event) => {
+            if (event.key !== "Enter") return;
+            event.preventDefault();
+            input.nextElementSibling.focus();
+          };
         }
       }
       row.querySelector("[data-drop]").onclick = () => {

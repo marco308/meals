@@ -4,7 +4,7 @@
 // convention. Pages without usable JSON-LD 422 with advice we show verbatim.
 
 import { aisles, api } from "../api.js";
-import { confirmDialog, debounce, emptyState, fmtRel, html, openDialog, render, skeleton, toast, webHref } from "../dom.js";
+import { action, confirmDialog, debounce, emptyState, fmtRel, html, loadError, onSubmit, openDialog, page, render, skeleton, toast, webHref } from "../dom.js";
 import { editable, linesEditor } from "./lines.js";
 
 let query = { search: "", tag: "", sort: "title", under30: false };
@@ -14,7 +14,7 @@ let query = { search: "", tag: "", sort: "title", under30: false };
 const TOP_TAGS = 8;
 let showAllTags = false;
 
-export async function renderRecipes(root) {
+export const renderRecipes = page(async (root) => {
   render(root, html`
     <div class="page">
       <div class="page-head">
@@ -117,7 +117,7 @@ export async function renderRecipes(root) {
       const ingestEmpty = results.querySelector("[data-ingest-empty]");
       if (ingestEmpty) ingestEmpty.onclick = () => ingestDialog();
     } catch (error) {
-      if (ticket === seq) toast(error.detail || error.message, "error");
+      if (ticket === seq) loadError(results, error, refresh);
     }
   };
 
@@ -139,7 +139,7 @@ export async function renderRecipes(root) {
   root.querySelector("[data-ingest]").onclick = () => ingestDialog();
 
   await refresh();
-}
+});
 
 const totalMinutes = (recipe) => (recipe.prep_minutes || 0) + (recipe.cook_minutes || 0) || null;
 
@@ -180,7 +180,7 @@ function ingestDialog() {
   };
 }
 
-export async function renderRecipeDetail(root, recipeId) {
+export const renderRecipeDetail = page(async (root, recipeId) => {
   render(root, skeleton());
   const recipe = await api(`/recipes/${recipeId}`);
   const total = totalMinutes(recipe);
@@ -234,7 +234,8 @@ export async function renderRecipeDetail(root, recipeId) {
   const ingList = root.querySelector("[data-ings]");
   renderIngredientLines(ingList, recipe);
 
-  root.querySelector("[data-del]").onclick = async () => {
+  const del = root.querySelector("[data-del]");
+  del.onclick = () => action(del, async () => {
     const ok = await confirmDialog({
       title: `Delete “${recipe.title}”?`,
       body: "Gone from the library for the whole household. Its cooked history stays on the record.",
@@ -242,20 +243,17 @@ export async function renderRecipeDetail(root, recipeId) {
       danger: true,
     });
     if (!ok) return;
-    try {
-      await api(`/recipes/${recipe.id}`, { method: "DELETE" });
-      toast("Recipe deleted.", "ok");
-      window.location.hash = "#/recipes";
-    } catch (error) {
-      toast(error.detail || error.message, "error"); // 409: still used by meals
-    }
-  };
+    await api(`/recipes/${recipe.id}`, { method: "DELETE" }); // 409: still used by meals
+    toast("Recipe deleted.", "ok");
+    if (root.isConnected) window.location.hash = "#/recipes";
+  });
 
   const reparseButton = root.querySelector("[data-reparse]");
-  if (reparseButton) reparseButton.onclick = () => reparse(recipe, root);
+  if (reparseButton) reparseButton.onclick = () => action(reparseButton, () => reparse(recipe, root));
 
-  root.querySelector("[data-plan-it]").onclick = () => planIt(recipe);
-}
+  const planButton = root.querySelector("[data-plan-it]");
+  planButton.onclick = () => action(planButton, () => planIt(recipe));
+});
 
 // Each line says what the household thinks of the food as well as how much:
 // a staple is usually in the cupboard already, and the verdict (Q17) is the
@@ -279,7 +277,7 @@ function renderIngredientLines(list, recipe, focusHandle = null) {
     `,
   )}`);
   for (const button of list.querySelectorAll("[data-line]")) {
-    button.onclick = () => editIngredientDialog(recipe, recipe.ingredients[Number(button.dataset.line)], (saved) => {
+    button.onclick = () => editIngredientDialog(list, recipe, recipe.ingredients[Number(button.dataset.line)], (saved) => {
       // An ingredient can sit on more than one line (garlic in the sauce and
       // the dressing), and they are all the same food.
       for (const line of recipe.ingredients) {
@@ -404,8 +402,9 @@ async function flushOrder(list, recipe) {
 // The ingredient's own curation, edited in place. It is the household-wide
 // ingredient, not this recipe's line: amounts belong to the recipe editor,
 // and a rename (a merge in disguise, Q21) to the Ingredients screen.
-async function editIngredientDialog(recipe, line, onSaved) {
+async function editIngredientDialog(list, recipe, line, onSaved) {
   const aisleList = await aisles();
+  if (!list.isConnected) return; // left the recipe while they loaded
   const dialog = openDialog(html`
     <h2>${line.name}</h2>
     <p class="sub">Applies everywhere “${line.name}” is used: every recipe, meal and shopping list. Amounts live in <a href="#/recipes/${recipe.id}/edit" data-edit-recipe>the recipe editor</a>, renaming on <a href="#/ingredients" data-ingredients>Ingredients</a>.</p>
@@ -434,29 +433,20 @@ async function editIngredientDialog(recipe, line, onSaved) {
   `);
   dialog.querySelector("[data-x]").onclick = () => dialog.close();
   for (const link of dialog.querySelectorAll("a")) link.onclick = () => dialog.close();
-  dialog.querySelector("[data-f]").onsubmit = async (event) => {
-    event.preventDefault();
-    const form = event.target;
-    const button = form.querySelector("button[type=submit]");
-    button.disabled = true;
-    try {
-      const saved = await api(`/ingredients/${line.ingredient_id}`, {
-        method: "PATCH",
-        body: {
-          aisle: form.aisle.value,
-          is_staple: form.is_staple.checked,
-          value_tier: form.value_tier.value,
-          value_note: form.value_note.value.trim() || null,
-        },
-      });
-      dialog.close();
-      toast(`Saved “${saved.name}”.`, "ok");
-      onSaved(saved);
-    } catch (error) {
-      button.disabled = false;
-      toast(error.detail || error.message, "error");
-    }
-  };
+  onSubmit(dialog.querySelector("[data-f]"), async (data) => {
+    const saved = await api(`/ingredients/${line.ingredient_id}`, {
+      method: "PATCH",
+      body: {
+        aisle: data.get("aisle"),
+        is_staple: data.get("is_staple") === "on",
+        value_tier: data.get("value_tier"),
+        value_note: data.get("value_note").trim() || null,
+      },
+    });
+    dialog.close();
+    toast(`Saved “${saved.name}”.`, "ok");
+    onSaved(saved);
+  });
 }
 
 // Parse once, reuse forever (Q3) means nothing ever re-fetches a recipe. This
@@ -472,22 +462,14 @@ async function reparse(recipe, root) {
   try {
     await run(false);
   } catch (error) {
-    if (error.status !== 409) {
-      toast(error.detail || error.message, "error");
-      return;
-    }
+    if (error.status !== 409) throw error;
     const ok = await confirmDialog({
       title: `Replace your edits to “${recipe.title}”?`,
       body: `This recipe has been edited here. Re-reading ${hostOf(recipe.source_url)} replaces the title, ingredients and method with whatever the page says now, and your corrections are gone.`,
       confirmLabel: "Re-read anyway",
       danger: true,
     });
-    if (!ok) return;
-    try {
-      await run(true);
-    } catch (retryError) {
-      toast(retryError.detail || retryError.message, "error");
-    }
+    if (ok) await run(true);
   }
 }
 
@@ -547,7 +529,7 @@ async function planIt(recipe) {
   }
 }
 
-export async function renderRecipeEditor(root, recipeId) {
+export const renderRecipeEditor = page(async (root, recipeId) => {
   render(root, skeleton());
   const recipe = recipeId ? await api(`/recipes/${recipeId}`) : null;
 
@@ -587,9 +569,8 @@ export async function renderRecipeEditor(root, recipeId) {
 
   const lines = linesEditor(root.querySelector("[data-lines]"), recipe?.ingredients ?? [], { reorder: true });
 
-  root.querySelector("[data-f]").onsubmit = async (event) => {
-    event.preventDefault();
-    const data = Object.fromEntries(new FormData(event.target));
+  onSubmit(root.querySelector("[data-f]"), async (form) => {
+    const data = Object.fromEntries(form);
     const body = {
       title: data.title.trim(),
       servings: data.servings ? Number(data.servings) : null,
@@ -600,14 +581,10 @@ export async function renderRecipeEditor(root, recipeId) {
       tags: data.tags.split(",").map((t) => t.trim()).filter(Boolean),
       ingredients: lines.read(),
     };
-    try {
-      const saved = recipe
-        ? await api(`/recipes/${recipe.id}`, { method: "PATCH", body })
-        : await api("/recipes", { method: "POST", body });
-      toast(recipe ? "Saved — meals using it resync their list lines." : "In the library.", "ok");
-      window.location.hash = `#/recipes/${saved.id}`;
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    }
-  };
-}
+    const saved = recipe
+      ? await api(`/recipes/${recipe.id}`, { method: "PATCH", body })
+      : await api("/recipes", { method: "POST", body });
+    toast(recipe ? "Saved — meals using it resync their list lines." : "In the library.", "ok");
+    if (root.isConnected) window.location.hash = `#/recipes/${saved.id}`;
+  });
+});

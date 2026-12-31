@@ -140,11 +140,11 @@ async function route() {
     const match = hash.match(pattern);
     if (match) {
       document.title = `${title} · YAMP`;
-      try {
-        await handler(contentRoot, match);
-      } catch (error) {
-        toast(error.detail || error.message, "error");
-      }
+      // Each visit gets an element of its own, so a page still loading when
+      // you leave it has nowhere left to draw (dom.js `page`, #339).
+      const view = document.createElement("div");
+      contentRoot.replaceChildren(view);
+      await handler(view, match);
       return;
     }
   }
@@ -152,6 +152,12 @@ async function route() {
 }
 
 window.addEventListener("hashchange", route);
+
+// The safety net under dom.js `action` and `page`: anything that fails with
+// nobody watching is still said out loud (#340).
+window.addEventListener("unhandledrejection", (event) => {
+  toast(event.reason?.detail || event.reason?.message || "Something went wrong. Reload the page and try again.", "error");
+});
 
 // "/" focuses the search box on list views, like every good big-screen tool.
 window.addEventListener("keydown", (event) => {

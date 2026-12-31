@@ -9,7 +9,7 @@
 
 import { api } from "../api.js";
 import { mealMakeup } from "./meals.js";
-import { confirmDialog, emptyState, fmtRel, foodEmoji, html, openDialog, render, skeleton, toast } from "../dom.js";
+import { action, confirmDialog, emptyState, fmtRel, foodEmoji, html, onSubmit, openDialog, page, render, searchPicker, skeleton, toast } from "../dom.js";
 
 // frozen_on is a bare date; give the relative formatter a midday so the
 // UTC-stamping in parseUtc can't roll it onto the day before.
@@ -17,7 +17,7 @@ const dateRel = (iso) => fmtRel(`${iso}T12:00:00`);
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const today = () => new Date().toLocaleDateString("en-CA"); // YYYY-MM-DD, local
 
-export async function renderFreezer(root) {
+export const renderFreezer = page(async (root) => {
   render(root, skeleton());
   const stock = await api("/freezer");
   const items = stock.items;
@@ -51,30 +51,20 @@ export async function renderFreezer(root) {
   root.querySelector("[data-add]").onclick = () => addDialog(root, stock.can_print_labels);
 
   for (const button of root.querySelectorAll("[data-label]")) {
-    button.onclick = async () => {
-      button.disabled = true;
-      await printLabel(button.dataset.label);
-      button.disabled = false;
-    };
+    button.onclick = () => action(button, () => printLabel(button.dataset.label));
   }
 
   for (const button of root.querySelectorAll("[data-take]")) {
-    button.onclick = async () => {
-      button.disabled = true;
-      try {
-        const left = await api(`/freezer/${button.dataset.take}/take`, { method: "POST", body: { portions: 1 } });
-        toast(
-          left.portions === 0
-            ? `That was the last of the ${left.label}.`
-            : `One out — ${plural(left.portions, "portion", "portions")} of ${left.label} left.`,
-          "ok",
-        );
-        renderFreezer(root);
-      } catch (error) {
-        button.disabled = false;
-        toast(error.detail || error.message, "error");
-      }
-    };
+    button.onclick = () => action(button, async () => {
+      const left = await api(`/freezer/${button.dataset.take}/take`, { method: "POST", body: { portions: 1 } });
+      toast(
+        left.portions === 0
+          ? `That was the last of the ${left.label}.`
+          : `One out — ${plural(left.portions, "portion", "portions")} of ${left.label} left.`,
+        "ok",
+      );
+      renderFreezer(root);
+    });
   }
   for (const button of root.querySelectorAll("[data-more]")) {
     button.onclick = async () => {
@@ -88,7 +78,7 @@ export async function renderFreezer(root) {
     };
   }
   for (const button of root.querySelectorAll("[data-remove]")) {
-    button.onclick = async () => {
+    button.onclick = () => action(button, async () => {
       const item = items.find((i) => i.id === button.dataset.remove);
       const ok = await confirmDialog({
         title: `Take out the ${item.label}?`,
@@ -100,9 +90,9 @@ export async function renderFreezer(root) {
       await api(`/freezer/${item.id}`, { method: "DELETE" });
       toast(`${item.label} is out of the freezer.`, "ok");
       renderFreezer(root);
-    };
+    });
   }
-}
+});
 
 // One label for one batch. The reply names the dish as it went on the label,
 // which is shortened when the full name would not fit.
@@ -196,20 +186,19 @@ async function addDialog(root, canPrint) {
     submit.textContent = ready ? `Freeze ${picked ? picked.label : labelInput.value.trim()}` : kind === "text" ? "Name it first" : "Pick one above";
   };
 
-  const search = async () => {
-    const q = query.value.trim() || undefined;
-    const rows =
-      kind === "meal"
-        ? (await api("/meals", { query: { search: q } })).map((m) => ({
-            id: m.id,
-            label: m.name,
-            sub: mealMakeup(m),
-          }))
-        : (await api("/recipes", { query: { search: q } })).map((r) => ({
-            id: r.id,
-            label: r.title,
-            sub: r.servings ? `serves ${r.servings}` : "",
-          }));
+  const find = async (search) =>
+    kind === "meal"
+      ? (await api("/meals", { query: { search } })).map((m) => ({
+          id: m.id,
+          label: m.name,
+          sub: mealMakeup(m),
+        }))
+      : (await api("/recipes", { query: { search } })).map((r) => ({
+          id: r.id,
+          label: r.title,
+          sub: r.servings ? `serves ${r.servings}` : "",
+        }));
+  const draw = (rows) => {
     render(results, html`
       ${rows.length === 0 && html`<li><span class="p-sub">Nothing matches — try “Something else” for free text.</span></li>`}
       ${rows.map(
@@ -235,6 +224,7 @@ async function addDialog(root, canPrint) {
       };
     }
   };
+  const search = searchPicker({ input: query, results, find, draw });
 
   for (const button of dialog.querySelectorAll("[data-kind]")) {
     button.onclick = () => {
@@ -252,33 +242,20 @@ async function addDialog(root, canPrint) {
     };
   }
   labelInput.oninput = refreshSubmit;
-  let timer;
-  query.oninput = () => {
-    clearTimeout(timer);
-    timer = setTimeout(search, 220);
-  };
 
-  dialog.querySelector("[data-f]").onsubmit = async (event) => {
-    event.preventDefault();
-    const data = new FormData(event.target);
+  onSubmit(dialog.querySelector("[data-f]"), async (data) => {
     const body = { portions: Number(data.get("portions")) || 1 };
     if (data.get("note").trim()) body.note = data.get("note").trim();
     if (data.get("frozen_on")) body.frozen_on = data.get("frozen_on");
     if (kind === "text") body.label = data.get("label").trim();
     else if (kind === "meal") body.meal_id = picked.id;
     else body.recipe_id = picked.id;
-    submit.disabled = true;
-    try {
-      const item = await api("/freezer", { method: "POST", body });
-      dialog.close();
-      toast(`In it goes — ${plural(item.portions, "portion", "portions")} of ${item.label}.`, "ok");
-      if (data.get("print_label")) await printLabel(item.id);
-      renderFreezer(root);
-    } catch (error) {
-      submit.disabled = false;
-      toast(error.detail || error.message, "error");
-    }
-  };
+    const item = await api("/freezer", { method: "POST", body });
+    dialog.close();
+    toast(`In it goes — ${plural(item.portions, "portion", "portions")} of ${item.label}.`, "ok");
+    if (data.get("print_label")) await printLabel(item.id);
+    renderFreezer(root);
+  });
 
   await search();
   query.focus();
