@@ -33,7 +33,12 @@ export const UNIT_WORDS = new Set(
  *  which the API calls "item". */
 export function parseQuick(text) {
   const amount = text.match(/^(\d+(?:[.,]\d+)?)(\s*)(.+)$/);
-  const quantity = amount ? parseFloat(amount[1].replace(",", ".")) : 0;
+  // A comma is a decimal point ("1,5 kg") unless it groups thousands, as in
+  // "1,500 g". Not after a zero: "0,250 kg" is a quarter. Left in the name it
+  // would be worse than a wrong guess, because the server cuts a name at its
+  // first comma and saves a food called "1". The iPhone app reads it the same.
+  const point = amount && /^[1-9]\d{0,2},\d{3}$/.test(amount[1]) ? "" : ".";
+  const quantity = amount ? parseFloat(amount[1].replace(",", point)) : 0;
   if (!(quantity > 0)) return { name: text }; // "milk", and "00 flour"
   const [, , space, rest] = amount;
 

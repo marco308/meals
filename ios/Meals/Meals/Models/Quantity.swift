@@ -192,10 +192,14 @@ enum QuantityParser {
     /// "nan" of "nan bread" isn't the number `Double` would make of it. A sign
     /// is read so that "-1 l" is refused rather than becoming a name.
     ///
-    /// A comma before exactly three digits could as well be grouping thousands
-    /// ("1,500 g"), a thousandfold difference, so that isn't guessed at. After
-    /// a zero it can only be a decimal ("0,250 kg").
+    /// A comma before exactly three digits groups thousands ("1,500 g"), except
+    /// after a zero ("0,250 kg"). Left in the name it would be worse than a
+    /// wrong guess: the server cuts a name at its first comma, and saves a food
+    /// called "1". The web app reads it the same.
     private static func number(_ word: String) -> Double? {
+        if word.wholeMatch(of: /[1-9]\d{0,2},\d{3}/.asciiOnlyDigits()) != nil {
+            return Double(word.replacing(",", with: ""))
+        }
         guard word.wholeMatch(of: /-?(\d+(\.\d*)?|\.\d+|\d+,\d{1,2}|0,\d+|\d+,\d{4,})/.asciiOnlyDigits()) != nil
         else { return nil }
         return Double(word.replacing(",", with: "."))

@@ -67,15 +67,10 @@ export const renderFreezer = page(async (root) => {
     });
   }
   for (const button of root.querySelectorAll("[data-more]")) {
-    button.onclick = async () => {
-      const item = items.find((i) => i.id === button.dataset.more);
-      try {
-        await api(`/freezer/${item.id}/add`, { method: "POST", body: { portions: 1 } });
-        renderFreezer(root);
-      } catch (error) {
-        toast(error.detail || error.message, "error");
-      }
-    };
+    button.onclick = () => action(button, async () => {
+      await api(`/freezer/${button.dataset.more}/add`, { method: "POST", body: { portions: 1 } });
+      renderFreezer(root);
+    });
   }
   for (const button of root.querySelectorAll("[data-remove]")) {
     button.onclick = () => action(button, async () => {

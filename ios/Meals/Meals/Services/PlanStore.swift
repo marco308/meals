@@ -556,9 +556,10 @@ final class RecipeStore {
             restore()
             return await inUseMessage(recipeId: id) ?? detail
         } catch {
-            guard started == generation, !(error is CancellationError) else { return nil }
+            guard started == generation else { return nil }
             restore()
-            return error.localizedDescription
+            // Cancelled: nobody to tell, but the recipe may well still be there.
+            return error is CancellationError ? nil : error.localizedDescription
         }
     }
 

@@ -193,6 +193,26 @@ final class LateReplyTests: XCTestCase {
 
     // MARK: - A late 401
 
+    /// Nobody is told about a cancelled delete, so the row has to come back:
+    /// the recipe may well still be there.
+    func testARecipeWhoseDeleteWasCancelledIsStillListed() async {
+        HeldProtocol.handler = { request in
+            request.httpMethod == "DELETE"
+                ? (401, Data(#"{"detail": "invalid token"}"#.utf8)) : (200, Self.recipes("Cottage pie"))
+        }
+        let store = RecipeStore(
+            api: {
+                var client = Self.client()
+                client.isCurrentToken = { _ in false }
+                return client
+            }, directory: directory
+        )
+        await store.refresh()
+        let problem = await store.delete(id: store.recipes[0].id)
+        XCTAssertNil(problem)
+        XCTAssertEqual(store.recipes.map(\.title), ["Cottage pie"])
+    }
+
     private func signedInServices() -> AppServices {
         let suite = "LateReplyTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

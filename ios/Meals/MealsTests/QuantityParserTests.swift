@@ -88,8 +88,9 @@ final class QuantityParserTests: XCTestCase {
         assertParses("1,5kg mince", "mince", 1.5, "kg")
         assertParses("mince 1,5kg", "mince", 1.5, "kg")
         assertParses("0,250 kg mince", "mince", 0.25, "kg")
-        // 1.5 g or 1500 g: not ours to guess.
-        assertParses("1,500 g flour", "1,500 g flour", nil, nil)
+        // Three digits after the comma: thousands.
+        assertParses("1,500 g flour", "flour", 1500, "g")
+        assertParses("flour 1,500g", "flour", 1500, "g")
     }
 
     func testPlainNameIsLeftAlone() {
