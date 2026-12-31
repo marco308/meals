@@ -62,6 +62,49 @@ class TestMatching:
         steps = matched_steps("Add the red wine vinegar and stir in something fresh.", _lines("fresh basil"))
         assert _names(steps[0]) == []
 
+    @pytest.mark.parametrize(
+        ("name", "text"),
+        [
+            ("baking soda", "Line a baking sheet."),
+            ("vegetable oil", "Peel it with a vegetable peeler."),
+            ("burger sauce", "Flip the burgers."),
+            ("fish sauce", "Simmer the sauce, then add the fish."),
+            ("roasted curry powder", "Cook until roasted, then serve the curry."),
+            ("chicken stock cube", "Cut the chicken into cubes."),
+            ("cream cheese", "Whip the cream."),
+            ("bacon strips", "Cut the pepper into strips."),
+            ("sesame seeds", "Scoop out the seeds."),
+        ],
+    )
+    def test_a_word_that_only_says_which_never_stands_for_the_food(self, name, text):
+        assert _names(matched_steps(text, _lines(name))[0]) == []
+
+    @pytest.mark.parametrize(
+        ("name", "text"),
+        [
+            ("olive oil", "Heat the oil."),
+            ("red onion", "Fry the onions."),
+            ("boneless skinless chicken thigh fillets", "Brown the chicken."),
+            ("boneless skinless chicken thigh fillets", "Turn the thighs."),
+            ("thick bone-in pork chop", "Rest the chop."),
+            ("thick bone-in pork chop", "Rest the pork."),
+            ("beef chuck roast", "Season the beef."),
+            ("fresh basil leaves", "Tear in the basil."),
+            ("cheddar cheese", "Grate in the cheddar."),
+            ("sesame seeds", "Scatter over the sesame."),
+            ("roasted curry powder", "Stir in the curry powder."),
+            ("pickled red onion", "Top with the pickled onions."),
+            ("reduced salt light soy sauce", "Add the soy sauce."),
+            ("ground cloves", "Add the cloves."),
+            ("salt to taste", "Add salt."),
+            ("oil for frying", "Heat the oil."),
+            ("salt and black pepper", "Add salt."),
+            ("salt and black pepper", "Add pepper."),
+        ],
+    )
+    def test_the_words_that_say_what_it_is_do(self, name, text):
+        assert _names(matched_steps(text, _lines(name))[0]) == [name]
+
     def test_a_longer_name_claims_its_words_first(self):
         steps = matched_steps("Pour in the chicken stock.", _lines("chicken stock", "chicken"))
         assert _names(steps[0]) == ["chicken stock"]

@@ -120,6 +120,29 @@ PRODUCTS = frozenset(
     """.split()  # noqa: SIM905 - a word list reads better as words
 )
 
+# Last words that say which part or shape of a food this is. The word before
+# them is the food, so it names it too: "chicken" is the chicken thigh.
+_CUTS = frozenset(
+    """
+    breast thigh leg wing drumstick fillet chop steak shoulder loin tenderloin belly
+    rib shank neck cheek butt chuck brisket joint cutlet mince meat cheese
+    """.split()  # noqa: SIM905 - a word list reads better as words
+)
+# And these say nothing without it: "cut into strips" is not the bacon strips.
+_SHAPES = frozenset(
+    """
+    piece strip cube slice chunk wedge half ring stick rasher floret clove leaf
+    sprig stalk seed flake granule ball roast
+    """.split()  # noqa: SIM905 - a word list reads better as words
+)
+# What a method makes for itself, so alone it is that and not the bottle:
+# "simmer the sauce" is not the fish sauce, nor "to a paste" the tomato paste.
+_MADE_HERE = frozenset(["sauce", "paste", "powder", "gravy", "dressing", "marinade", "mix"])
+# Where a name stops naming: "oil for frying", "salsa from a jar".
+_ASIDES = frozenset(["for", "from", "with", "on", "to", "in"])
+# How many words of a longer name are enough to be sure of it.
+_MAX_RUN = 3
+
 _WORD = re.compile(r"[a-z]+(?:'[a-z]+)?")
 # "purée" and "puree" are one word, and so are "goat’s" and "goat's". Letter
 # for letter, so a word's place in the folded text is its place in the text.
@@ -169,30 +192,85 @@ def word_spans(text: str) -> list[tuple[str, int, int]]:
     return [(singular_word(match[0]), match.start(), match.end()) for match in _WORD.finditer(folded)]
 
 
+def _only_describes(word: str) -> bool:
+    """A word that says which or how, never what: "red", "roasted"."""
+    return word in _DESCRIPTORS or len(word) <= 2 or (word.endswith("ed") and not word.endswith("eed"))
+
+
+def _naming_part(words: tuple[str, ...]) -> tuple[str, ...]:
+    """A name without what trails after it: "flour tortilla seeded or plain"
+    is a flour tortilla, but "bone in pork chop" is a pork chop."""
+    for at, word in enumerate(words):
+        said_what = not all(map(_only_describes, words[:at]))
+        if word in _ASIDES and said_what and words[at - 1] not in ("bone", "skin", "shell"):
+            words = words[:at]
+            break
+    end = len(words)
+    while end and _only_describes(words[end - 1]):
+        end -= 1
+    return words[:end] or words
+
+
+def _words_alone(name: tuple[str, ...]) -> set[str]:
+    """The words of a name that can stand for the food by themselves: the one
+    it ends on, which is what the food is, and never one that only says which.
+    A burger sauce is not "the burger", nor baking soda "the baking". Where a
+    name ends on a cut or a shape, the food is the word before that."""
+    words = _naming_part(name)
+    alone: set[str] = set()
+    if "and" in words:
+        # "salt and black pepper" is two foods; "cinnamon and raisin bagel" is one.
+        at = words.index("and")
+        if at and sum(not _only_describes(word) for word in words[at + 1 :]) == 1:
+            alone.add(words[at - 1])
+    end = len(words)
+    while end and (words[end - 1] in _CUTS or words[end - 1] in _SHAPES):
+        end -= 1
+    if not end or _only_describes(words[end - 1]):
+        alone.update(words[-1:])  # "ground cloves"
+    else:
+        alone.update(word for word in words[end:] if word in _CUTS)
+        # Not the cream of "cream cheese", nor the stock of a "stock cube".
+        if end == len(words) or words[end - 1] not in PRODUCTS:
+            alone.add(words[end - 1])
+    return {word for word in alone if not _only_describes(word) and word not in _MADE_HERE}
+
+
 def food_aliases(lines: list[Line]) -> dict[tuple[str, ...], uuid.UUID]:
-    """Each food's full name, and every word of it that names that food and
-    no other in this recipe: "olive oil" is also "oil" unless there is a
-    second oil, and "red onion" is "onion" but never "red". A word shared
-    with something made from it still names the food itself: "chicken" is the
-    chicken thigh, not the chicken stock."""
+    """Each food's full name, and every shorter way to say it that means that
+    food and no other in this recipe. That is a run of its words ("curry
+    powder" for roasted curry powder), one of them with its last ("pickled
+    onion" for pickled red onion), or the one word that says what it is:
+    "olive oil" is also "oil" unless there is a second oil, and "red onion"
+    is "onion" but never "red". A word shared with something made from it
+    still names the food itself: "chicken" is the chicken thigh, not the
+    chicken stock."""
     foods: dict[uuid.UUID, tuple[str, ...]] = {}
     for line in lines:
         foods.setdefault(line.ingredient_id, tuple(_words(line.name)))
     aliases: dict[tuple[str, ...], uuid.UUID] = {}
     owners: dict[str, set[uuid.UUID]] = {}
+    runs: dict[tuple[str, ...], set[uuid.UUID]] = {}
     for ingredient_id, words in foods.items():
         if words:
             aliases[words] = ingredient_id
         for word in words:
             owners.setdefault(word, set()).add(ingredient_id)
+        shorter = [words[at : at + size] for size in range(2, _MAX_RUN + 1) for at in range(len(words) - size + 1)]
+        shorter += [(word, words[-1]) for word in words[:-2]]
+        for run in shorter:
+            if not _only_describes(run[-1]):
+                runs.setdefault(run, set()).add(ingredient_id)
+    for run, ids in runs.items():
+        if len(ids) == 1:
+            aliases.setdefault(run, next(iter(ids)))
+    alone = {ingredient_id: _words_alone(words) for ingredient_id, words in foods.items()}
     for word, ids in owners.items():
-        if word in _DESCRIPTORS or len(word) <= 2:
-            continue
         if len(ids) > 1:
             # Shared by several: it still means the one that isn't a product
             # made from it, when there is exactly one of those.
             ids = {i for i in ids if foods[i][-1] == word or foods[i][-1] not in PRODUCTS}
-        if len(ids) == 1:
+        if len(ids) == 1 and word in alone[next(iter(ids))]:
             aliases.setdefault((word,), next(iter(ids)))
     return aliases
 
