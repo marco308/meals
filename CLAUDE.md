@@ -119,6 +119,10 @@ instrumentation a new feature usually needs.
   spent by `_claim_invite`, one conditional `UPDATE … WHERE accepted_at IS NULL`
   in the same transaction as the account or move it pays for. Never a read
   followed by a write, which lets every request that read it first through.
+  Anything that adds or removes a member, or acts on a count of them, first
+  takes `accounts.lock_households` (or `lock_membership`, #325), before its
+  first write and after any bcrypt: without it somebody can join between "is
+  anybody left?" and the delete, and be deleted too.
 - **Account lifecycle** (Q20, `services/accounts.py`). Deleting the last member
   of a household deletes the household's data; deleting anyone else deletes only
   them. The order of deletes is load-bearing — `household_id` columns carry no
@@ -154,7 +158,10 @@ instrumentation a new feature usually needs.
   `REAP_ABANDONED_AFTER_DAYS` is set, only a one-member household with nothing
   anybody made in it and no money ever involved, only after a warning email
   that actually went (marked once, never on a relay failure), and a sign-in
-  clears it. Keep the emptiness test stricter than `household_has_content`: an
+  clears it: every session is made by `routers/auth.open_session`, which calls
+  `accounts.came_back`, and so does any request with a token somebody still
+  had, because signing out deletes the token that would have shown it (#328).
+  Each deletion re-checks everything under the household's lock. Keep the emptiness test stricter than `household_has_content`: an
   empty active list is made by merely opening the app.
 - **OAuth for `/mcp` is the API's, and off by default** (Q27, #8,
   `routers/oauth.py` over `services/oauth.py`). `OAUTH_ENABLED` makes the API
@@ -529,6 +536,9 @@ instrumentation a new feature usually needs.
   applied (`_claim_event_time`, the `_claim_invite` shape), because SQLite takes
   no lock on a read. It is staged with the change it guards, so a refused grant
   rolls it back.
+  And **an event makes one commit** (#331): `grant` and `expire` are called
+  with `commit=False`, so the change and its ledger row land together. The
+  operator's CLI uses their default, which commits.
 - **A demo server deletes every household on it** (`services/demo.py`,
   `routers/demo.py`, `python -m app.demo`). `DEMO_MODE` is off everywhere but
   the public demo (`demo-meals.marcuslab.uk`): there, "Try the demo" in the web
@@ -740,6 +750,11 @@ against the pages router, so a new page fails until it is linked. iOS links
 price on it, and the listing rests on 3.1.3(f). Because there is no iOS job in
 CI, that absence is asserted from `tests/unit/test_app_store_metadata.py`
 alongside the metadata lint.
+
+**No text holding a NUL gets past the edge** (#332): `deps.refuse_nul` is a
+dependency of the whole app, because a Postgres text column can't store one and
+a 500 in the offline queue is retried for ever. A schema doesn't have to think
+about it; a route that parses its own body does.
 
 ## Testing
 

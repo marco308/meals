@@ -208,6 +208,7 @@ async def grant(
     customer_id: str | None = None,
     price_conflict: str = REFUSE_PRICE_CHANGE,
     tracking: Tracking | None = None,
+    commit: bool = True,
 ) -> Entitlement:
     """Put a household on a tier until a date, or forever with `until=None`.
 
@@ -227,6 +228,10 @@ async def grant(
     `tracking` is the webhook's: which subscription this is and whose card. It
     is applied only once every check above has passed, so a refused grant
     leaves nothing staged behind it.
+
+    `commit=False` is the webhook's too (#331): the change is flushed and goes
+    in with the ledger row, so neither can exist without the other, and the
+    caller calls `announce_grant` once it has committed.
     """
     if tier not in limits.TIERS:
         raise EntitlementError(f"{tier!r} is not a tier; choose one of {', '.join(limits.TIERS)}")
@@ -268,15 +273,23 @@ async def grant(
         track(household, tracking)
     _reset_dunning(household)
 
-    await db.commit()
+    if commit:
+        await db.commit()
+        announce_grant(household)
+    else:
+        await db.flush()
+    return describe(household)
+
+
+def announce_grant(household: Household) -> None:
+    """The line and the counter for a grant that has been committed."""
     log_event(
         "entitlement.granted",
-        outcome=tier,
+        outcome=household.tier,
         household_id=household.id,
-        source=source,
-        until=until.isoformat() if until else None,
+        source=household.entitlement_source,
+        until=_aware(household.paid_until).isoformat() if household.paid_until else None,
     )
-    return describe(household)
 
 
 async def extend(
@@ -340,6 +353,7 @@ async def expire(
     at: datetime,
     note: str | None = None,
     tracking: Tracking | None = None,
+    commit: bool = True,
 ) -> Entitlement:
     """Bring the expiry forward to `at`, or leave an earlier one where it is.
 
@@ -356,6 +370,8 @@ async def expire(
     leaves: that is a comp, or one an operator has already revoked to the free
     tier, and giving it a date would only send it an email about a year it
     does not have.
+
+    `commit` is as on `grant`, with `announce_expiry` for the caller to call.
     """
     if household.paid_until is not None and _aware(at) < _aware(household.paid_until):
         household.paid_until = at
@@ -366,10 +382,18 @@ async def expire(
         household.entitlement_note = note
     if tracking is not None:
         track(household, tracking)
-    await db.commit()
+    if commit:
+        await db.commit()
+        announce_expiry(household)
+    else:
+        await db.flush()
+    return describe(household)
+
+
+def announce_expiry(household: Household) -> None:
+    """The line and the counter for an expiry that has been committed."""
     until = _aware(household.paid_until).isoformat() if household.paid_until is not None else None
     log_event("entitlement.expired", household_id=household.id, until=until)
-    return describe(household)
 
 
 def track(household: Household, tracking: Tracking) -> None:

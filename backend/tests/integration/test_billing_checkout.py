@@ -279,6 +279,76 @@ async def test_checkout_refuses_a_household_that_already_has_one(stripe, auth_cl
     assert not route.called
 
 
+async def _lapsed(sessions, **columns) -> None:
+    """A household whose paid year ended 20 days ago, so its grace period is
+    over and the free tier's caps are back."""
+    async with sessions() as db:
+        household = (await db.execute(select(Household))).scalars().one()
+        household.tier = limits.PAID
+        household.paid_until = datetime.now(UTC) - timedelta(days=20)
+        household.entitlement_source = "stripe"
+        for name, value in columns.items():
+            setattr(household, name, value)
+        await db.commit()
+        assert limits.effective_tier(household) == limits.FREE
+
+
+@respx.mock
+@pytest.mark.parametrize("state", [entitlements.RENEWING, entitlements.CANCELLED])
+async def test_an_unpaid_subscription_outlasting_the_grace_period_still_blocks(stripe, auth_client, sessions, state):
+    """#326: how long the processor retries a declined card is its setting, and
+    may be longer than the grace period here. While it might still collect, a
+    second subscription is a second charge."""
+    route = respx.post("https://api.stripe.com/v1/checkout/sessions")
+    await _lapsed(sessions, billing_subscription_id="sub_1", billing_subscription_state=state)
+
+    response = await auth_client.post("/billing/checkout")
+    assert response.status_code == 409, response.text
+    assert "still open at the payment processor" in response.json()["detail"]
+    assert "POST /billing/portal" in response.json()["detail"]
+    assert not route.called
+    subscription = (await auth_client.get("/billing/subscription")).json()
+    assert (subscription["can_checkout"], subscription["can_manage"]) == (False, True)
+
+
+async def test_the_refusal_never_points_at_a_portal_that_is_not_there(stripe, auth_client, sessions, settings_override):
+    settings_override(BILLING_MANAGE_URL="")
+    await _lapsed(sessions, billing_subscription_id="sub_1", billing_subscription_state=entitlements.RENEWING)
+    refused = await auth_client.post("/billing/checkout")
+    assert refused.status_code == 409
+    assert "portal" not in refused.json()["detail"]
+    assert "Whoever runs this server" in refused.json()["detail"]
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "columns",
+    [
+        pytest.param({"billing_subscription_id": "sub_1", "billing_subscription_state": "ended"}, id="ended"),
+        pytest.param({"entitlement_source": entitlements.COMP}, id="a comp that ran out"),
+        pytest.param(
+            {
+                "entitlement_source": entitlements.COMP,
+                "billing_subscription_id": "sub_1",
+                "billing_subscription_state": "ended",
+            },
+            id="a comp after a subscription that ended",
+        ),
+        pytest.param({}, id="paid before subscriptions were tracked"),
+        pytest.param(
+            {"tier": limits.FREE, "paid_until": None, "entitlement_source": None}, id="never paid, or revoked"
+        ),
+    ],
+)
+async def test_a_lapsed_household_with_nothing_running_can_subscribe(stripe, auth_client, sessions, columns):
+    respx.post("https://api.stripe.com/v1/checkout/sessions").mock(
+        return_value=httpx.Response(200, json={"url": "https://checkout.stripe.com/c/pay/cs_test_1"})
+    )
+    await _lapsed(sessions, **columns)
+    assert (await auth_client.get("/billing/subscription")).json()["can_checkout"] is True
+    assert (await auth_client.post("/billing/checkout")).status_code == 201
+
+
 @respx.mock
 async def test_a_processor_refusal_says_nobody_was_charged(stripe, auth_client, sessions):
     """A misconfigured price is the operator's problem, and the person who

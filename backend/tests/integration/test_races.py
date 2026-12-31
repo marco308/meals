@@ -17,9 +17,13 @@ enough for writers to take turns the way Postgres makes them. A barrier holds
 every request just after it has found the code valid, which is the worst
 interleaving there is, so the outcome doesn't depend on scheduling luck.
 
-RACES_DATABASE_URL runs the file against another server instead, which is how to
-see Postgres settle these. Every table in it is dropped first, so give it a
-throwaway database: postgresql+asyncpg://postgres:x@127.0.0.1:55432/postgres.
+The same goes for who is in a household (#325): "is anybody left?" and the
+delete that follows are two statements, and somebody can join between them.
+
+SQLite and Postgres reach the same answers by different locks, so the file runs
+against a Postgres too when it is given one to empty and refill:
+`RACES_DATABASE_URL=postgresql+asyncpg://... uv run pytest tests/integration/test_races.py`.
+Every table in that database is dropped first, so make it a throwaway one.
 """
 
 import asyncio
@@ -35,10 +39,21 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app import limits
 from app.database import Base, enforce_sqlite_foreign_keys, get_db
 from app.main import app
-from app.models import AuthToken, CookedEvent, HouseholdInvite, Ingredient, ListItem, Recipe, ShoppingList, User
+from app.models import (
+    AuthToken,
+    CookedEvent,
+    Household,
+    HouseholdInvite,
+    Ingredient,
+    ListItem,
+    Recipe,
+    ShoppingList,
+    User,
+)
 from app.routers import auth as auth_router
 from app.routers import freezer as freezer_router
 from app.routers import plans as plans_router
+from app.services import accounts
 from tests.conftest import create_meal, create_plan, create_recipe, get_list, register
 
 PASSWORD = "a-strong-password"
@@ -47,9 +62,9 @@ RACERS = 5
 
 @pytest.fixture
 async def racing_engine(tmp_path):
-    elsewhere = os.environ.get("RACES_DATABASE_URL")
-    engine = create_async_engine(elsewhere or f"sqlite+aiosqlite:///{tmp_path / 'races.db'}")
-    if not elsewhere:
+    url = os.environ.get("RACES_DATABASE_URL") or f"sqlite+aiosqlite:///{tmp_path / 'races.db'}"
+    engine = create_async_engine(url)
+    if url.startswith("sqlite"):
         enforce_sqlite_foreign_keys(engine)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
@@ -384,3 +399,174 @@ class TestOneLiveList:
         async with sessions() as db:
             (line,) = (await db.execute(select(ListItem))).scalars().all()
             assert line.quantity == (2000 if already_listed else 1000)
+
+
+class TestWhoIsLeftInAHousehold:
+    """#325. Each test holds one request just after it has counted a household's
+    members and starts the other then. Before the count was made under a lock,
+    the second one finished inside that gap."""
+
+    @pytest.fixture
+    def after_the_count(self, monkeypatch):
+        """Hold every count `delete_user` and `move_user_to_household` make for
+        long enough that a request which is not waiting its turn would finish."""
+        counted = asyncio.Event()
+        count, successor = accounts.household_user_count, accounts.next_lead
+
+        def held(real):
+            async def wrapper(*args, **kwargs):
+                result = await real(*args, **kwargs)
+                counted.set()
+                await asyncio.sleep(0.75)
+                return result
+
+            return wrapper
+
+        monkeypatch.setattr(accounts, "household_user_count", held(count))
+        monkeypatch.setattr(accounts, "next_lead", held(successor))
+        return counted
+
+    async def rows(self, sessions, model) -> list:
+        async with sessions() as db:
+            return list((await db.execute(select(model))).scalars())
+
+    async def test_somebody_joining_as_the_last_member_deletes(self, client, sessions, after_the_count):
+        lead = await register(client, email="lead@example.com", name="Lead")
+        code = await an_invite(client, lead)
+
+        deleting = asyncio.create_task(
+            client.request("DELETE", "/auth/me", json={"password": PASSWORD}, headers=headers(lead))
+        )
+        await after_the_count.wait()
+        joined = await client.post(
+            "/auth/register",
+            json={
+                "email": "joiner@example.com",
+                "password": PASSWORD,
+                "display_name": "Joiner",
+                "invite_code": code,
+            },
+        )
+        deleted = await deleting
+
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json()["household_deleted"] is True
+        # The household they were invited to had gone, and so had the code: an
+        # answer, rather than an account that stops existing a moment later.
+        assert joined.status_code == 400, joined.text
+        assert joined.json()["detail"] == auth_router.INVITE_INVALID
+        assert await self.rows(sessions, User) == []
+        assert await self.rows(sessions, Household) == []
+
+    async def test_somebody_moving_in_as_the_last_member_deletes(self, client, sessions, after_the_count):
+        """The same race with an account that already has a library to lose."""
+        lead = await register(client, email="lead@example.com", name="Lead")
+        code = await an_invite(client, lead)
+        mover = await register(client, email="mover@example.com", name="Mover")
+        await client.post("/recipes", json={"title": "Chilli", "servings": 2}, headers=headers(mover))
+
+        deleting = asyncio.create_task(
+            client.request("DELETE", "/auth/me", json={"password": PASSWORD}, headers=headers(lead))
+        )
+        await after_the_count.wait()
+        moved = await client.post(
+            "/auth/invites/redeem",
+            json={"code": code, "force": True, "password": PASSWORD},
+            headers=headers(mover),
+        )
+        assert (await deleting).status_code == 200
+        assert moved.status_code == 400, moved.text
+        me = await client.get("/auth/me", headers=headers(mover))
+        assert me.json()["household_id"] == mover["user"]["household_id"]
+        assert [recipe.title for recipe in await self.rows(sessions, Recipe)] == ["Chilli"]
+
+    async def test_the_last_two_members_deleting_at_once(self, client, sessions, after_the_count):
+        lead = await register(client, email="lead@example.com", name="Lead")
+        other = await register(
+            client, email="other@example.com", name="Other", invite_code=await an_invite(client, lead)
+        )
+        await client.post("/recipes", json={"title": "Chilli", "servings": 2}, headers=headers(lead))
+
+        responses = await asyncio.gather(
+            *(
+                client.request("DELETE", "/auth/me", json={"password": PASSWORD}, headers=headers(who))
+                for who in (lead, other)
+            )
+        )
+
+        assert [r.status_code for r in responses] == [200, 200]
+        # One of them was the last one out, and took the data as asked.
+        assert sorted(r.json()["household_deleted"] for r in responses) == [False, True]
+        for model in (User, Household, Recipe):
+            assert await self.rows(sessions, model) == []
+
+    async def test_the_same_account_deleted_twice_at_once(self, client, sessions, after_the_count):
+        lead = await register(client, email="lead@example.com", name="Lead")
+        responses = await asyncio.gather(
+            *(
+                client.request("DELETE", "/auth/me", json={"password": PASSWORD}, headers=headers(lead))
+                for _ in range(2)
+            )
+        )
+        assert sorted(r.status_code for r in responses) == [200, 409]
+        assert await self.rows(sessions, User) == []
+
+    async def test_two_people_moving_into_each_others_household(self, client, sessions, after_the_count):
+        """Both need both households, which is a deadlock unless they are
+        always locked in the same order."""
+        pair = [await register(client, email=f"p{i}@example.com", name=f"P{i}") for i in range(2)]
+        codes = [await an_invite(client, person) for person in pair]
+
+        responses = await asyncio.gather(
+            *(
+                client.post(
+                    "/auth/invites/redeem",
+                    json={"code": code, "force": True, "password": PASSWORD},
+                    headers=headers(person),
+                )
+                for person, code in zip(pair, reversed(codes), strict=True)
+            )
+        )
+
+        assert sorted(r.status_code for r in responses) in ([200, 400], [200, 409])
+        (household,) = await self.rows(sessions, Household)
+        assert [user.household_id for user in await self.rows(sessions, User)] == [household.id] * 2
+
+    async def test_somebody_joins_while_the_only_member_types_a_password(self, client, sessions, monkeypatch):
+        """They were alone when asked, and lead somebody by the time they go."""
+        host = await register(client, email="host@example.com", name="Host")
+        mover = await register(client, email="mover@example.com", name="Mover")
+        into_host, into_mover = await an_invite(client, host), await an_invite(client, mover)
+        real = auth_router.verify_password
+
+        async def slowly(*args):
+            matched = await real(*args)
+            await register(client, email="joiner@example.com", name="Joiner", invite_code=into_mover)
+            return matched
+
+        monkeypatch.setattr(auth_router, "verify_password", slowly)
+        response = await client.post(
+            "/auth/invites/redeem",
+            json={"code": into_host, "force": True, "password": PASSWORD},
+            headers=headers(mover),
+        )
+        assert response.status_code == 409
+        assert "hand it to another member first" in response.json()["detail"]
+        assert len(await self.rows(sessions, Household)) == 2
+
+    async def test_signing_in_as_the_account_is_deleted(self, client, sessions, monkeypatch):
+        person = await register(client, email="gone@example.com", name="Gone")
+        real, deleted = auth_router.verify_password, []
+
+        async def slowly(*args):
+            matched = await real(*args)
+            if not deleted:
+                deleted.append(True)
+                gone = await client.request("DELETE", "/auth/me", json={"password": PASSWORD}, headers=headers(person))
+                assert gone.status_code == 200
+            return matched
+
+        monkeypatch.setattr(auth_router, "verify_password", slowly)
+        response = await client.post("/auth/login", json={"email": "gone@example.com", "password": PASSWORD})
+        assert response.status_code == 401, response.text
+        assert await self.rows(sessions, AuthToken) == []

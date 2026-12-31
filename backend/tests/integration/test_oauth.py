@@ -333,6 +333,16 @@ class TestPublishedIdentity:
 
 
 class TestDynamicRegistration:
+    async def test_a_body_nested_past_what_the_parser_will_follow(self, client):
+        """#332: RecursionError is not a ValueError, so this was a 500."""
+        response = await client.post(
+            "/oauth/register",
+            content="[" * 200_000 + "]" * 200_000,
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["error"] == "invalid_client_metadata"
+
     async def test_register_and_connect(self, client, user):
         registered = await client.post(
             "/oauth/register",
