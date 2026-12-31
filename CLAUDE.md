@@ -572,6 +572,8 @@ it boring to operate:
   you are still there) and shows a retry when a load fails. A button or form
   that calls the API goes through `action()` or `onSubmit()`, which hold it
   down and show the error. A search box over a list is a `searchPicker()`.
+- `js/units.js` is the list of unit words the quick-add box knows, a copy of
+  `services/units.py` that `test_web_client.py` keeps in step.
 - **"New plan" wraps up the plan it replaces, first.** The API allows more
   than one active plan and every one of them feeds the shopping list, so a new
   plan that left the old one open would count each carried-over meal twice.

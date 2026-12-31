@@ -4,6 +4,7 @@
 
 import { api, invalidateAisles } from "../api.js";
 import { action, chooseDialog, emptyState, fmtDate, html, onSubmit, page, render, skeleton, toast } from "../dom.js";
+import { parseQuick } from "../units.js";
 
 let staplesMode = false;
 let showExcluded = false;
@@ -444,22 +445,6 @@ function newListQuestion(ticked, left) {
     title: "Start a new list?",
     body: `What's in the trolley moves to Previous shops. Keep the ${things} you didn't get, or start with nothing on the list.`,
     choices: [blank, { label: `Keep ${things}`, value: "/shopping-list/clear-basket" }],
-  };
-}
-
-// "2 l milk" / "500g flour" / "2 tins of chopped tomatoes" / plain "milk".
-// The server enforces the unit convention (metric or a natural count) and its
-// 422 explains the conversion, so this parser can stay naive.
-function parseQuick(text) {
-  const match = text.match(/^(\d+(?:[.,]\d+)?)\s*([a-zA-Z]+)?\s+(.+)$/);
-  if (!match) return { name: text };
-  let name = match[3].trim();
-  if (name.toLowerCase().startsWith("of ")) name = name.slice(3);
-  return {
-    name,
-    quantity: parseFloat(match[1].replace(",", ".")),
-    unit: match[2] || null,
-    raw: text,
   };
 }
 

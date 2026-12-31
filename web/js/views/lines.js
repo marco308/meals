@@ -158,7 +158,8 @@ export function linesEditor(container, initial = [], { reorder = false } = {}) {
         .map((line) => ({
           name: line.name.trim(),
           quantity: line.quantity,
-          unit: line.unit?.trim() || null,
+          // An amount with no unit is a count, which the API calls "item".
+          unit: line.unit?.trim() || (line.quantity !== null ? "item" : null),
           raw: line.dirty ? null : line.raw,
         }));
     },

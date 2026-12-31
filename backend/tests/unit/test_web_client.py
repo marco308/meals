@@ -15,7 +15,7 @@ shipped, exactly as the export test makes an unlisted column loud.
 There is no JavaScript test harness in this repo (no build step is the whole
 point of `web/`), so most of this reads the source. It asserts what is
 *listed*, not what renders; whether the card looks right is a browser's job.
-`dom.js`, which imports nothing, is also run,
+The two modules that import nothing, `dom.js` and `units.js`, are also run,
 under plain `node` with a few lines standing in for the document, wherever
 there is a `node` to run them (CI's runners have one).
 """
@@ -30,7 +30,7 @@ from pathlib import Path
 import pytest
 
 from app import limits
-from app.services import slots
+from app.services import slots, units
 
 JS = Path(__file__).resolve().parents[3] / "web" / "js"
 WEB = JS / "views"
@@ -342,3 +342,53 @@ def test_every_page_is_wrapped_in_page():
         name for path in WEB.glob("*.js") for name in re.findall(r"export const (render\w+) = page\(", path.read_text())
     }
     assert routed == wrapped
+
+
+# ── quick add (#338) ──
+
+
+def test_the_web_knows_the_units_the_server_does():
+    """The quick-add box takes a word for a unit only if it is one, so its
+    list has to be services/units.py's: a missing word turns "2 punnets
+    strawberries" into two "punnets strawberries". That includes the units the
+    API refuses, because its refusal is what says how to convert them. "c" is
+    left out: the API never refused it, and only recipe pages write it."""
+    known = {
+        *units.METRIC_UNITS,
+        *units.METRIC_LENGTH_UNITS,
+        *units.IMPERIAL_LENGTH_UNITS,
+        *units.SPOON_UNITS,
+        *units.unit_forms(units.NATURAL_UNITS | units.CONTAINER_UNITS | {"item"}),
+        *units.UNIT_SYNONYMS,
+        *units.BANNED_UNITS,
+        *(set(units.INGEST_CONVERSIONS) - {"c"}),
+    }
+    source = (JS / "units.js").read_text()
+    listed = re.search(r"UNIT_WORDS = new Set\(\s*`([^`]*)`", source)
+    assert listed, "web/js/units.js no longer lists UNIT_WORDS in the shape this lint reads"
+    words = set(listed.group(1).split()) | set(re.findall(r'\.concat\("([^"]+)"\)', source))
+    assert words == known
+
+
+@pytest.mark.parametrize(
+    ("typed", "name", "quantity", "unit"),
+    [
+        ("milk", "milk", None, None),
+        ("6 eggs", "eggs", 6, "item"),
+        ("2 red onions", "red onions", 2, "item"),
+        ("1,5 kg potatoes", "potatoes", 1.5, "kg"),
+        ("500g flour", "flour", 500, "g"),
+        ("2 Tins of chopped tomatoes", "chopped tomatoes", 2, "tins"),
+        ("2x onions", "onions", 2, "x"),
+        ("2 cups flour", "flour", 2, "cups"),
+        ("8 fl oz milk", "milk", 8, "fl oz"),
+        ("2 tbsp. oil", "oil", 2, "tbsp"),
+        ("4 rashers", "rashers", 4, "item"),
+        ("7up", "7up", None, None),
+        ("00 flour", "00 flour", None, None),
+        ("100% cocoa", "100% cocoa", None, None),
+    ],
+)
+def test_quick_add_reads_what_was_typed(tmp_path, typed, name, quantity, unit):
+    body = _run_js(tmp_path, "units.js", f"out(m.parseQuick({json.dumps(typed)}));")
+    assert (body["name"], body.get("quantity"), body.get("unit")) == (name, quantity, unit)
