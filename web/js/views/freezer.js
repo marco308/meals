@@ -11,9 +11,9 @@ import { api } from "../api.js";
 import { mealMakeup } from "./meals.js";
 import { action, confirmDialog, emptyState, fmtRel, foodEmoji, html, onSubmit, openDialog, page, render, searchPicker, skeleton, toast } from "../dom.js";
 
-// frozen_on is a bare date; give the relative formatter a midday so the
-// UTC-stamping in parseUtc can't roll it onto the day before.
-const dateRel = (iso) => fmtRel(`${iso}T12:00:00`);
+// frozen_on is a bare date, so it goes in as that day here rather than as a
+// UTC datetime, which is the day before or after in some places.
+const dateRel = (iso) => fmtRel(new Date(`${iso}T12:00:00`));
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const today = () => new Date().toLocaleDateString("en-CA"); // YYYY-MM-DD, local
 

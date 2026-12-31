@@ -1,7 +1,7 @@
 // Shell and router. Hash routing, so the server only ever serves /app/ and
 // its assets — deep links (#/recipes/…) never need server-side routes.
 
-import { api, session } from "./api.js";
+import { api, session, signOut } from "./api.js";
 import { html, render, toast } from "./dom.js";
 import { finishSso } from "./sso.js";
 import { renderCookMode } from "./views/cook.js";
@@ -75,21 +75,13 @@ function renderShell() {
   contentRoot = shell.querySelector("#view");
 }
 
-// Forgetting the token here is not enough on its own: the session stayed valid
-// on the server for the rest of its 30 days, which is what a token copied off a
-// shared computer needs. The request is dispatched (with the token still in
-// its header) before the token is dropped, and not awaited — a server that is
-// down must not keep somebody signed in.
-function signOut() {
-  api("/auth/logout", { method: "POST" }).catch(() => {});
-  session.clear();
-  window.location.hash = "#/login";
-}
-
 function markActive(hash) {
   for (const link of shell.querySelectorAll("[data-nav]")) {
     const item = NAV.find((n) => n.hash === link.getAttribute("href"));
-    link.classList.toggle("active", item.match.test(hash));
+    const active = item.match.test(hash);
+    link.classList.toggle("active", active);
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
   }
 }
 

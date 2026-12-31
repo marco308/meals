@@ -62,7 +62,9 @@ export const renderPlan = page(async (root, planId = null) => {
       <div class="menu-card">
         <div class="menu-title-row">
           <div>
-            <div class="menu-title" data-label ${isActive ? 'title="Click to rename"' : ""}>${plan.label}</div>
+            ${isActive
+              ? html`<button type="button" class="menu-title" data-label title="Click to rename">${plan.label}</button>`
+              : html`<div class="menu-title">${plan.label}</div>`}
             <p class="menu-sub">${plan.meals.length} ${plan.meals.length === 1 ? "option" : "options"} · no days attached</p>
           </div>
         </div>
@@ -224,11 +226,12 @@ function renameInline(label, plan, reload) {
   const input = document.createElement("input");
   input.type = "text";
   input.value = plan.label;
+  input.setAttribute("aria-label", "Plan name");
   label.replaceWith(input);
   input.focus();
   input.select();
   let closed = false;
-  const done = async (save) => {
+  const done = async (save, fromKeyboard = false) => {
     if (closed) return; // Enter triggers blur too — settle once
     closed = true;
     const typed = input.value.trim();
@@ -242,10 +245,11 @@ function renameInline(label, plan, reload) {
       }
     }
     input.replaceWith(label); // nothing changed, so the old name goes back
+    if (fromKeyboard) label.focus();
   };
   input.onkeydown = (e) => {
-    if (e.key === "Enter") done(true);
-    if (e.key === "Escape") done(false);
+    if (e.key === "Enter") done(true, true);
+    if (e.key === "Escape") done(false, true);
   };
   input.onblur = () => done(true);
 }

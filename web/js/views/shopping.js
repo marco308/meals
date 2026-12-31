@@ -112,9 +112,12 @@ function aisleGroups(list) {
 
 function itemRow(item, inExcludedPile) {
   const adhocOnly = item.sources.every((s) => s.ad_hoc);
+  // One food can be on two lines, a tin and a weight, so the amount is part of
+  // what tells the buttons apart for somebody listening to them.
+  const what = [item.name, item.display].filter(Boolean).join(", ");
   return html`
     <div class="shop-item ${item.checked ? "done" : ""}" data-item="${item.id}">
-      <button class="tick" data-tick="${item.id}" aria-pressed="${item.checked}" aria-label="Got it"></button>
+      <button class="tick" data-tick="${item.id}" aria-pressed="${item.checked}" aria-label="Got ${what}"></button>
       <span class="qty">${item.display}</span>
       <div class="i-main">
         <span class="i-name">${item.name}</span>
@@ -124,10 +127,10 @@ function itemRow(item, inExcludedPile) {
       </div>
       <div class="i-actions">
         ${inExcludedPile
-          ? html`<button class="icon-btn" data-need="${item.id}">need it after all</button>`
-          : html`<button class="icon-btn" data-have="${item.id}" title="Skip this shop without forgetting why it was needed">have it</button>`}
-        ${!item.is_staple && html`<button class="icon-btn" data-make-staple="${item.ingredient_id}" data-name="${item.name}" title="Keep it at home: it waits in the staples check until you're low">staple</button>`}
-        ${adhocOnly && html`<button class="icon-btn warm" data-del="${item.id}">delete</button>`}
+          ? html`<button class="icon-btn" data-need="${item.id}" aria-label="need it after all: ${what}">need it after all</button>`
+          : html`<button class="icon-btn" data-have="${item.id}" aria-label="have it: ${what}" title="Skip this shop without forgetting why it was needed">have it</button>`}
+        ${!item.is_staple && html`<button class="icon-btn" data-make-staple="${item.ingredient_id}" data-name="${item.name}" aria-label="staple: ${item.name}" title="Keep it at home: it waits in the staples check until you're low">staple</button>`}
+        ${adhocOnly && html`<button class="icon-btn warm" data-del="${item.id}" aria-label="delete ${what}">delete</button>`}
       </div>
     </div>
   `;

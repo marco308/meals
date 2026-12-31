@@ -22,7 +22,7 @@
 // that would go with you) send it to sign in there again instead, and pick up
 // where they left off when it comes back (sso.js `after`).
 
-import { aisles, api, download, invalidateAisles, session } from "../api.js";
+import { aisles, api, download, invalidateAisles, session, signOut } from "../api.js";
 import { action, confirmDialog, copyText, fmtDate, fmtRel, html, onSubmit, openDialog, page, parseUtc, render, skeleton, toast } from "../dom.js";
 import { goToProvider, takeAfter } from "../sso.js";
 
@@ -56,6 +56,9 @@ export const renderSettings = page(async (root) => {
         <div>
           <h1>Settings</h1>
           <p class="sub">${user.household_name || "Home"} · signed in as ${user.display_name}</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn ghost" data-signout>Sign out</button>
         </div>
       </div>
 
@@ -281,6 +284,9 @@ export const renderSettings = page(async (root) => {
     const form = root.querySelector(selector);
     if (form) onSubmit(form, work);
   };
+
+  // The sidebar's own is hidden on a phone, where this is the only one (#346).
+  root.querySelector("[data-signout]").onclick = signOut;
 
   onForm("[data-verify]", async (data) => {
     const code = data.get("code").trim();

@@ -154,9 +154,15 @@ export const parseUtc = (iso) => new Date(iso.endsWith("Z") || iso.includes("+")
 
 const REL = new Intl.RelativeTimeFormat("en-GB", { numeric: "auto" });
 
-export function fmtRel(iso) {
-  if (!iso) return "";
-  const days = Math.round((parseUtc(iso) - Date.now()) / 86_400_000);
+const localMidnight = (date) => new Date(date.getFullYear(), date.getMonth(), date.getDate());
+
+// Counted in calendar days here, not in spans of 24 hours: 8 am is still
+// "today" at 9 pm (#346). Rounded because a day the clocks change isn't 24
+// hours long. Takes the API's datetimes, or a Date that is already local.
+export function fmtRel(when) {
+  if (!when) return "";
+  const then = when instanceof Date ? when : parseUtc(when);
+  const days = Math.round((localMidnight(then) - localMidnight(new Date())) / 86_400_000);
   if (Math.abs(days) >= 365) return REL.format(Math.trunc(days / 365), "year");
   if (Math.abs(days) >= 30) return REL.format(Math.trunc(days / 30), "month");
   if (Math.abs(days) >= 7) return REL.format(Math.trunc(days / 7), "week");

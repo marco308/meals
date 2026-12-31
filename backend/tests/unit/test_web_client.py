@@ -437,3 +437,42 @@ def test_a_new_assistant_token_keeps_automatic_preparation():
     """PUT /household/assistant takes a missing auto_prepare as off."""
     source = (WEB / "settings.js").read_text()
     assert 'auto_prepare: auto ? auto.checked : data.get("auto_prepare") === "on"' in source
+
+
+# ── reachable by everybody (#346) ──
+
+
+def test_a_phone_can_sign_out_and_the_sections_keep_their_names():
+    css = (JS.parent / "app.css").read_text()
+    assert not re.search(r"\.n-label \{[^}]*display: none", css), "a hidden label leaves the link with no name"
+    assert "data-signout" in (WEB / "settings.js").read_text(), "the sidebar's sign out is hidden on a phone"
+
+
+def test_a_tick_says_what_it_ticks_and_a_plan_can_be_renamed_by_keyboard():
+    assert 'aria-label="Got ${what}"' in (WEB / "shopping.js").read_text()
+    assert '<button type="button" class="menu-title" data-label' in (WEB / "plan.js").read_text()
+
+
+@pytest.mark.parametrize(
+    ("then", "said"),
+    [
+        ("2026-06-10T08:00:00Z", "today"),
+        ("2026-06-09T23:30:00Z", "yesterday"),
+        ("2026-06-11T00:30:00Z", "tomorrow"),
+        ("2026-06-04T12:00:00Z", "6 days ago"),
+        ("2026-06-03T23:00:00Z", "last week"),
+    ],
+)
+def test_relative_dates_count_calendar_days(tmp_path, then, said):
+    """8 am is still today at 9 pm: whole days on the calendar, not spans of
+    24 hours rounded to the nearest."""
+    now = 'Date.now = () => RealDate.parse("2026-06-10T21:00:00Z")'
+    script = f"""
+const RealDate = Date;
+globalThis.Date = class extends RealDate {{
+  constructor(...args) {{ super(...(args.length ? args : ["2026-06-10T21:00:00Z"])); }}
+}};
+{now};
+out(m.fmtRel("{then}"));
+"""
+    assert _run_js(tmp_path, "dom.js", script, TZ="UTC") == said

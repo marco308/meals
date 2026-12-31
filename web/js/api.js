@@ -144,6 +144,17 @@ export async function download(path) {
   setTimeout(() => URL.revokeObjectURL(href), 60_000);
 }
 
+// Forgetting the token here is not enough on its own: the session stayed valid
+// on the server for the rest of its 30 days, which is what a token copied off a
+// shared computer needs. The request is dispatched (with the token still in
+// its header) before the token is dropped, and not awaited — a server that is
+// down must not keep somebody signed in.
+export function signOut() {
+  api("/auth/logout", { method: "POST" }).catch(() => {});
+  session.clear();
+  window.location.hash = "#/login";
+}
+
 let aisleCache = null;
 export async function aisles() {
   aisleCache ||= await api("/aisles");
