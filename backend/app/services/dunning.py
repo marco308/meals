@@ -12,7 +12,8 @@ smallness is the point — dunning that nags is dunning people filter.
 Both are one-shot, marked on the household, and both marks are cleared whenever
 the expiry moves (`entitlements._reset_dunning`), so next year gets its own pair.
 A relay failure leaves the mark unset, so the next run tries again rather than
-silently swallowing the only warning somebody was going to get.
+silently swallowing the only warning somebody was going to get. Each mark is
+committed as its email goes, so a run that is killed repeats at most one (#331).
 
 Nothing here runs on a self-hosted instance. There is no scheduler in the app:
 this is `python -m app.dunning` from cron, and with no SMTP configured, or no
@@ -108,6 +109,10 @@ async def run(db: AsyncSession, *, now: datetime | None = None, dry_run: bool = 
 
     sent = []
     for notice in notices:
+        # Looked up again, because every email before this one took a while:
+        # somebody who renewed meanwhile is no longer due this.
+        if not await _still_due(db, notice):
+            continue
         subject, body = _message(notice, grace_days=settings.entitlement_grace_days)
         try:
             await send_email(notice.to, subject, body, purpose="dunning", household_id=notice.household_id)
@@ -117,17 +122,29 @@ async def run(db: AsyncSession, *, now: datetime | None = None, dry_run: bool = 
             reason = type(exc.__cause__ or exc).__name__
             log_event("dunning.failed", outcome=notice.kind, household_id=notice.household_id, reason=reason)
             continue
-        household = await db.get(Household, notice.household_id)
+        household = await _still_due(db, notice)
         if household is not None:
+            # Not if it was renewed while this was sending: that cleared the
+            # marks for next year's pair, and this would use one of them up.
             stamp = datetime.now(UTC)
             if notice.kind == WARNING:
                 household.expiry_warned_at = stamp
             else:
                 household.lapse_notified_at = stamp
+        await db.commit()
         sent.append(notice)
         log_event("dunning.sent", outcome=notice.kind, household_id=notice.household_id)
-    await db.commit()
     return sent
+
+
+async def _still_due(db: AsyncSession, notice: Notice) -> Household | None:
+    """The household, if the date this notice is about still stands and nobody
+    has been told about it."""
+    household = await db.get(Household, notice.household_id, populate_existing=True)
+    if household is None or household.paid_until is None or _aware(household.paid_until) != notice.paid_until:
+        return None
+    told = household.expiry_warned_at if notice.kind == WARNING else household.lapse_notified_at
+    return household if told is None else None
 
 
 def _message(notice: Notice, *, grace_days: int) -> tuple[str, str]:

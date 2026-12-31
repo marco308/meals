@@ -73,8 +73,10 @@ entitlement, and each was a way to give away a year or take one that was paid:
 import hashlib
 import hmac
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 import httpx
@@ -661,15 +663,18 @@ async def handle(db: AsyncSession, raw_body: bytes, headers: dict[str, str], pay
             tracking=entitlements.Tracking(
                 subscription_id=event.subscription_id, state=_tracked_state(event), at=event.occurred_at
             ),
+            commit=False,
         )
+        expired = partial(entitlements.announce_expiry, household)
         if event.action == REVOKE:
-            return await _record(db, event, REVOKED, detail=None)
+            return await _record(db, event, REVOKED, detail=None, announce=expired)
         held = f"status {event.status}" + (" with collection paused" if event.collection_paused else "")
         return await _record(
             db,
             event,
             UNPAID,
             detail=f"{held}, so nothing is granted and the grace period runs from here",
+            announce=expired,
         )
 
     if not event.status_known:
@@ -729,6 +734,7 @@ async def handle(db: AsyncSession, raw_body: bytes, headers: dict[str, str], pay
                 at=event.occurred_at,
                 payer_id=await _payer(db, event, household),
             ),
+            commit=False,
         )
     except entitlements.EntitlementError as exc:
         # Deterministic: retrying will fail identically, so the endpoint answers
@@ -738,7 +744,7 @@ async def handle(db: AsyncSession, raw_body: bytes, headers: dict[str, str], pay
         # because nothing was applied.
         await db.rollback()
         return await _record(db, event, REFUSED, detail=str(exc)[:300])
-    return await _record(db, event, GRANTED, detail=None)
+    return await _record(db, event, GRANTED, detail=None, announce=partial(entitlements.announce_grant, household))
 
 
 async def _record_absent(db: AsyncSession, event: Incoming) -> str:
@@ -1003,8 +1009,15 @@ async def _record(
     *,
     detail: str | None,
     household_id: uuid.UUID | None = _UNSET,
+    announce: Callable[[], None] | None = None,
 ) -> str:
-    """Write the ledger row, then count and log it."""
+    """Write the ledger row, then count and log it.
+
+    This is the one commit an event makes (#331). Whatever the event changed is
+    staged by now and lands with the row that says so, or not at all: a process
+    that dies before this has done nothing, and the processor's retry does all
+    of it. `announce` logs that change, and runs only once it is true.
+    """
     on_household = event.household_id if household_id is _UNSET else household_id
     db.add(
         BillingEvent(
@@ -1031,6 +1044,8 @@ async def _record(
         if await _find_event(db, event) is None:
             raise  # not the ledger's uniqueness, so it is not ours to absorb
         return _observe(event, DUPLICATE, detail=None, household_id=on_household)
+    if announce is not None:
+        announce()
     return _observe(event, outcome, detail=detail, household_id=on_household)
 
 
