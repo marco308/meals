@@ -13,7 +13,7 @@ line keeps its id for as long as anything needs it.
 
 import uuid
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -72,17 +72,20 @@ def _meal_contributions(meal: Meal) -> list[Contribution]:
 async def _find_item(
     db: AsyncSession, list_id: uuid.UUID, ingredient_id: uuid.UUID, unit: str | None
 ) -> ListItem | None:
-    """The line a share in `unit` lands on, if the list has one (Q28).
-
-    The same unit first. A share with no unit has no amount to add, so it joins
-    whatever line the food has. A share with an amount takes over a line that
-    has none ("salt" becomes "salt 9 g") rather than sitting beside it."""
     result = await db.execute(
         select(ListItem)
         .where(ListItem.list_id == list_id, ListItem.ingredient_id == ingredient_id)
         .order_by(ListItem.created_at)
     )
-    lines = result.scalars().all()
+    return match_item(result.scalars().all(), unit)
+
+
+def match_item(lines: Sequence[ListItem], unit: str | None) -> ListItem | None:
+    """The line a share in `unit` lands on, given the food's lines oldest first (Q28).
+
+    The same unit first. A share with no unit has no amount to add, so it joins
+    whatever line the food has. A share with an amount takes over a line that
+    has none ("salt" becomes "salt 9 g") rather than sitting beside it."""
     if (same := next((line for line in lines if line.unit == unit), None)) is not None:
         return same
     if unit is None:
