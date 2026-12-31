@@ -502,6 +502,52 @@ class TestReparse:
         assert fresh["edited"] is False
         assert fresh["parse_source"] == "jsonld"
 
+    @staticmethod
+    def _meanwhile(monkeypatch, act) -> None:
+        """Have `act` happen while the corrected page is being fetched."""
+
+        async def slow_fetch(url: str) -> str:
+            response = await act()
+            assert response.is_success, response.text
+            return fixture_html("jsonld_simple_corrected.html")
+
+        monkeypatch.setattr(recipe_parser, "fetch_page", slow_fetch)
+
+    async def test_an_edit_saved_during_the_fetch_is_kept(self, auth_client, fetch_stub, monkeypatch):
+        recipe = await self._ingested(auth_client, fetch_stub)
+        path = f"/recipes/{recipe['id']}"
+        self._meanwhile(monkeypatch, lambda: auth_client.patch(path, json={"title": "Dad's chilli"}))
+
+        response = await auth_client.post(f"{path}/reparse", json={})
+        assert response.status_code == 409
+        assert "force" in response.json()["detail"]
+
+        after = (await auth_client.get(path)).json()
+        assert (after["title"], after["edited"]) == ("Dad's chilli", True)
+        assert after["servings"] == 4  # nothing from the new page landed
+
+    async def test_force_covers_an_edit_saved_during_the_fetch(self, auth_client, fetch_stub, monkeypatch):
+        recipe = await self._ingested(auth_client, fetch_stub)
+        path = f"/recipes/{recipe['id']}"
+        self._meanwhile(monkeypatch, lambda: auth_client.patch(path, json={"title": "Dad's chilli"}))
+
+        response = await auth_client.post(f"{path}/reparse", json={"force": True})
+        assert response.status_code == 200, response.text
+        assert response.json()["title"] == "Best Ever Chilli Con Carne"
+        assert response.json()["edited"] is False
+        # The page as stored, not only as answered.
+        assert (await auth_client.get(path)).json() == response.json()
+
+    @pytest.mark.parametrize("force", [False, True])
+    async def test_a_recipe_deleted_during_the_fetch_is_a_404(self, auth_client, fetch_stub, monkeypatch, force):
+        recipe = await self._ingested(auth_client, fetch_stub)
+        path = f"/recipes/{recipe['id']}"
+        self._meanwhile(monkeypatch, lambda: auth_client.delete(path))
+
+        response = await auth_client.post(f"{path}/reparse", json={"force": force})
+        assert response.status_code == 404
+        assert (await auth_client.get("/recipes")).json() == []
+
     async def test_ingredient_curation_survives(self, auth_client, fetch_stub):
         """Aisle, staple and value tier live on the ingredient, not the recipe
         line, so a re-parse must not cost the household its curation (Q17)."""
