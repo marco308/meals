@@ -15,9 +15,10 @@ import uuid
 from collections import defaultdict
 from collections.abc import Iterable
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.database import insert_if_absent
 from app.models import Ingredient, ListItem, ListItemSource, Meal, PlanMeal, ShoppingList
 from app.schemas.shopping import AdhocItemIn
 from app.services.catalog import get_or_create_ingredient
@@ -33,16 +34,13 @@ _NOTHING = 1e-6
 
 
 async def get_active_list(db: AsyncSession, household_id: uuid.UUID) -> ShoppingList:
-    result = await db.execute(
-        select(ShoppingList)
-        .where(ShoppingList.household_id == household_id, ShoppingList.status == "active")
-        .order_by(ShoppingList.created_at)
-    )
-    shopping_list = result.scalars().first()
+    """The household's live list, made if it has none. `uq_shopping_lists_one_active`
+    is what keeps it to one: two requests that both find none make one between them."""
+    live = select(ShoppingList).where(ShoppingList.household_id == household_id, ShoppingList.status == "active")
+    shopping_list = (await db.execute(live)).scalar_one_or_none()
     if shopping_list is None:
-        shopping_list = ShoppingList(household_id=household_id)
-        db.add(shopping_list)
-        await db.flush()
+        await insert_if_absent(db, ShoppingList, household_id=household_id)
+        shopping_list = (await db.execute(live)).scalar_one()
     return shopping_list
 
 
@@ -141,25 +139,38 @@ async def remove_meal_contributions(db: AsyncSession, shopping_list: ShoppingLis
     await db.flush()
 
 
+async def find_replayed_add(db: AsyncSession, household_id: uuid.UUID, client_id: uuid.UUID) -> ListItem | None:
+    """The line an ad-hoc add with this client id already landed on, whichever
+    of the household's lists that line is on now.
+
+    Not only the active one: a phone that lost the answer and syncs after
+    somebody finished the shop is replaying an add that was made, and shopped
+    for or dropped, with the list it was on (#323). A line "Finish shop" carried
+    over took its contributions along, so it is found where it is. Should the
+    id be on two lists, as this once allowed, the live one is the answer."""
+    result = await db.execute(
+        select(ListItem)
+        .join(ListItemSource, ListItemSource.item_id == ListItem.id)
+        .join(ShoppingList, ListItem.list_id == ShoppingList.id)
+        .where(ShoppingList.household_id == household_id, ListItemSource.client_key == str(client_id))
+        .order_by(case((ShoppingList.status == "active", 0), else_=1), ShoppingList.created_at.desc())
+    )
+    return result.scalars().first()
+
+
 async def add_adhoc_item(
     db: AsyncSession, household_id: uuid.UUID, shopping_list: ShoppingList, payload: AdhocItemIn
 ) -> tuple[ListItem, bool]:
     """Add an ad-hoc item (milk, bin bags). Returns (item, created_new_source).
 
     Idempotent when the client supplies an id: replaying the same request
-    finds the recorded client key and changes nothing.
+    finds the recorded client key and changes nothing, even once the list it
+    was added to has been archived.
     """
     if payload.id is not None:
-        replay = await db.execute(
-            select(ListItemSource)
-            .join(ListItem, ListItemSource.item_id == ListItem.id)
-            .where(ListItem.list_id == shopping_list.id, ListItemSource.client_key == str(payload.id))
-        )
-        existing_source = replay.scalars().first()
-        if existing_source is not None:
-            item = await db.get(ListItem, existing_source.item_id)
-            assert item is not None
-            return item, False
+        replayed = await find_replayed_add(db, household_id, payload.id)
+        if replayed is not None:
+            return replayed, False
 
     # Never limited, in any tier. `/shopping-list*` is exempt from every billing
     # block exactly as it is exempt from the client gate (planning/08-freemium.md
@@ -181,10 +192,18 @@ async def add_adhoc_item(
         )
         db.add(item)
         await db.flush()
-    elif item.checked:
-        item.checked = False
+    # Typing it in says "I need this", which outranks whatever was hiding the
+    # line: a tick, an "already have it", or being a staple nobody marked as low.
+    item.checked = False
+    item.excluded = False
+    if ingredient.is_staple:
+        item.staple_needed = True
+    # The contribution's own id follows from the client's, so two copies of one
+    # request in flight together cannot both be stored: the second is refused by
+    # the primary key, and the router answers it as the replay it is.
     db.add(
         ListItemSource(
+            id=uuid.uuid5(household_id, str(payload.id)) if payload.id is not None else uuid.uuid4(),
             item_id=item.id,
             ad_hoc=True,
             quantity=quantity,
@@ -203,15 +222,22 @@ def needed_by_a_plan(item: ListItem) -> bool:
     return any(source.plan_meal_id is not None for source in item.sources)
 
 
-async def archive_and_replace(db: AsyncSession, shopping_list: ShoppingList) -> ShoppingList:
+async def archive_and_replace(db: AsyncSession, shopping_list: ShoppingList) -> tuple[ShoppingList, bool]:
+    """Archive this list and start a fresh one. Returns the household's live
+    list, and whether it was this call that finished the old one.
+
+    Two phones pressing "Finish shop" together finish one shop: the second
+    finds the list archived already and gets the list the first one started,
+    rather than archiving that too."""
     from app.models.users import utcnow
 
-    shopping_list.status = "archived"
-    shopping_list.archived_at = utcnow()
-    fresh = ShoppingList(household_id=shopping_list.household_id)
-    db.add(fresh)
-    await db.flush()
-    return fresh
+    finished = await db.execute(
+        update(ShoppingList)
+        .where(ShoppingList.id == shopping_list.id, ShoppingList.status == "active")
+        .values(status="archived", archived_at=utcnow())
+        .execution_options(synchronize_session=False)
+    )
+    return await get_active_list(db, shopping_list.household_id), finished.rowcount == 1
 
 
 async def clear_basket(db: AsyncSession, shopping_list: ShoppingList) -> tuple[ShoppingList, int]:
@@ -230,7 +256,11 @@ async def clear_basket(db: AsyncSession, shopping_list: ShoppingList) -> tuple[S
 
     One UPDATE rather than a read and a write per line, so a tick landing at
     the same moment is either in the basket or not, never lost in between."""
-    fresh = await archive_and_replace(db, shopping_list)
+    fresh, finished = await archive_and_replace(db, shopping_list)
+    if not finished:
+        # Another phone got there first; what it kept is what was kept.
+        kept = await db.execute(select(func.count(ListItem.id)).where(ListItem.list_id == fresh.id))
+        return fresh, kept.scalar_one()
     staples = select(Ingredient.id).where(
         Ingredient.household_id == shopping_list.household_id, Ingredient.is_staple.is_(True)
     )

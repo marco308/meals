@@ -80,7 +80,7 @@ export async function renderFreezer(root) {
     button.onclick = async () => {
       const item = items.find((i) => i.id === button.dataset.more);
       try {
-        await api(`/freezer/${item.id}`, { method: "PATCH", body: { portions: item.portions + 1 } });
+        await api(`/freezer/${item.id}/add`, { method: "POST", body: { portions: 1 } });
         renderFreezer(root);
       } catch (error) {
         toast(error.detail || error.message, "error");

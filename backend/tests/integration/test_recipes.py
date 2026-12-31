@@ -321,6 +321,25 @@ class TestIngest:
 
 
 class TestBrowseAndEdit:
+    async def test_a_wildcard_in_a_search_is_just_a_character(self, auth_client):
+        for title in ("2% milk pudding", "Rice pudding", "snake_case cake"):
+            await create_recipe(auth_client, title=title)
+
+        async def found(search: str) -> list[str]:
+            return [r["title"] for r in (await auth_client.get("/recipes", params={"search": search})).json()]
+
+        assert await found("%") == ["2% milk pudding"]
+        assert await found("2% MILK") == ["2% milk pudding"]
+        assert await found("_") == ["snake_case cake"]
+        assert await found("/") == []  # what escapes the others is searched for too
+
+    async def test_the_time_filter_leaves_out_recipes_with_no_times(self, auth_client):
+        await create_recipe(auth_client, title="No idea")
+        await create_recipe(auth_client, title="Quick", cook_minutes=5)
+        await create_recipe(auth_client, title="No cooking at all", prep_minutes=0, cook_minutes=0)
+        quick = await auth_client.get("/recipes", params={"max_total_minutes": 5})
+        assert [r["title"] for r in quick.json()] == ["No cooking at all", "Quick"]
+
     async def test_search_and_filters(self, auth_client):
         await create_recipe(auth_client, title="Spaghetti Bolognese", tags=["italian"], cook_minutes=45)
         await create_recipe(auth_client, title="Quick Stir-fry", tags=["asian"], cook_minutes=15, prep_minutes=10)
@@ -501,6 +520,52 @@ class TestReparse:
         # The stored recipe is the page again, so it is no longer edited here.
         assert fresh["edited"] is False
         assert fresh["parse_source"] == "jsonld"
+
+    @staticmethod
+    def _meanwhile(monkeypatch, act) -> None:
+        """Have `act` happen while the corrected page is being fetched."""
+
+        async def slow_fetch(url: str) -> str:
+            response = await act()
+            assert response.is_success, response.text
+            return fixture_html("jsonld_simple_corrected.html")
+
+        monkeypatch.setattr(recipe_parser, "fetch_page", slow_fetch)
+
+    async def test_an_edit_saved_during_the_fetch_is_kept(self, auth_client, fetch_stub, monkeypatch):
+        recipe = await self._ingested(auth_client, fetch_stub)
+        path = f"/recipes/{recipe['id']}"
+        self._meanwhile(monkeypatch, lambda: auth_client.patch(path, json={"title": "Dad's chilli"}))
+
+        response = await auth_client.post(f"{path}/reparse", json={})
+        assert response.status_code == 409
+        assert "force" in response.json()["detail"]
+
+        after = (await auth_client.get(path)).json()
+        assert (after["title"], after["edited"]) == ("Dad's chilli", True)
+        assert after["servings"] == 4  # nothing from the new page landed
+
+    async def test_force_covers_an_edit_saved_during_the_fetch(self, auth_client, fetch_stub, monkeypatch):
+        recipe = await self._ingested(auth_client, fetch_stub)
+        path = f"/recipes/{recipe['id']}"
+        self._meanwhile(monkeypatch, lambda: auth_client.patch(path, json={"title": "Dad's chilli"}))
+
+        response = await auth_client.post(f"{path}/reparse", json={"force": True})
+        assert response.status_code == 200, response.text
+        assert response.json()["title"] == "Best Ever Chilli Con Carne"
+        assert response.json()["edited"] is False
+        # The page as stored, not only as answered.
+        assert (await auth_client.get(path)).json() == response.json()
+
+    @pytest.mark.parametrize("force", [False, True])
+    async def test_a_recipe_deleted_during_the_fetch_is_a_404(self, auth_client, fetch_stub, monkeypatch, force):
+        recipe = await self._ingested(auth_client, fetch_stub)
+        path = f"/recipes/{recipe['id']}"
+        self._meanwhile(monkeypatch, lambda: auth_client.delete(path))
+
+        response = await auth_client.post(f"{path}/reparse", json={"force": force})
+        assert response.status_code == 404
+        assert (await auth_client.get("/recipes")).json() == []
 
     async def test_ingredient_curation_survives(self, auth_client, fetch_stub):
         """Aisle, staple and value tier live on the ingredient, not the recipe

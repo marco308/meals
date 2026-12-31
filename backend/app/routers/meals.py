@@ -223,7 +223,7 @@ async def list_meals(
     """`slot` keeps the meals that can fill it, whichever of their slots it is."""
     query = select(Meal).where(Meal.household_id == user.household_id).order_by(Meal.name)
     if search:
-        query = query.where(Meal.name.ilike(f"%{search}%"))
+        query = query.where(Meal.name.icontains(search, autoescape=True))
     result = await db.execute(query)
     meals = list(result.scalars())
     # Filtered here rather than in SQL, like recipe tags: JSON membership is

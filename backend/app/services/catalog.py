@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import limits
+from app.database import insert_if_absent
 from app.models import Ingredient, Recipe, RecipeIngredient
 from app.schemas.catalog import MAX_RECIPE_LINES, MAX_RECIPE_MINUTES, MAX_SERVINGS, MAX_TAG_LENGTH, RecipeCreate
 from app.schemas.common import IngredientLineIn
@@ -36,16 +37,15 @@ async def get_or_create_ingredient(
     # The fallback matters for names that fold to nothing (","): a punctuation
     # ingredient is bad data, an unnamed one breaks every client that shows it.
     canonical = canonical_ingredient_name(name) or " ".join(name.lower().split())
-    result = await db.execute(
-        select(Ingredient).where(Ingredient.household_id == household_id, Ingredient.name == canonical)
-    )
-    ingredient = result.scalar_one_or_none()
+    named = select(Ingredient).where(Ingredient.household_id == household_id, Ingredient.name == canonical)
+    ingredient = (await db.execute(named)).scalar_one_or_none()
     if ingredient is None:
         if count_against_limits:
             await limits.enforce(db, household_id, "ingredients")
-        ingredient = Ingredient(household_id=household_id, name=canonical, aisle=guess_aisle(canonical))
-        db.add(ingredient)
-        await db.flush()
+        # Another request may be adding the same food right now: whoever is
+        # second takes the first one's row rather than failing (#324).
+        await insert_if_absent(db, Ingredient, household_id=household_id, name=canonical, aisle=guess_aisle(canonical))
+        ingredient = (await db.execute(named)).scalar_one()
     return ingredient
 
 

@@ -10,23 +10,27 @@ cooking — the cooked record was written when the batch was made.
 import uuid
 
 from fastapi import APIRouter, HTTPException, Request, status
+from sqlalchemy import select
 
 from app.deps import CurrentUser, DbSession
+from app.models import FreezerItem
 from app.routers.meals import get_meal
 from app.routers.skill import base_url
 from app.schemas.freezer import (
+    MAX_PORTIONS,
     FreezerAddIn,
     FreezerItemOut,
     FreezerItemUpdate,
     FreezerLabelIn,
     FreezerLabelOut,
+    FreezerMoreIn,
     FreezerOut,
     FreezerTakeIn,
 )
 from app.serializers import freezer_item_out
 from app.services import labels
 from app.services.catalog import get_recipe
-from app.services.freezer import add_batch, get_item, list_freezer, take_portions
+from app.services.freezer import add_batch, add_portions, get_item, list_freezer, take_portions
 
 router = APIRouter(prefix="/freezer", tags=["freezer"])
 
@@ -96,7 +100,8 @@ async def update_freezer_item(
 ) -> FreezerItemOut:
     """Correct a batch: set `portions` outright (a recount), rename it, change
     the note or the date it went in. To eat from it use
-    POST /freezer/{item_id}/take instead, which also clears an emptied batch."""
+    POST /freezer/{item_id}/take instead, which also clears an emptied batch,
+    and to add to it POST /freezer/{item_id}/add."""
     item = await get_item(db, user.household_id, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail=NOT_FOUND)
@@ -127,8 +132,38 @@ async def take_from_freezer(
         raise HTTPException(status_code=404, detail=NOT_FOUND)
     snapshot = freezer_item_out(item)  # taken before the row may be deleted
     remaining = await take_portions(db, item, payload.portions)
+    if remaining is None:
+        raise HTTPException(status_code=404, detail=NOT_FOUND)
     await db.commit()
     return snapshot.model_copy(update={"portions": remaining})
+
+
+@router.post("/{item_id}/add", response_model=FreezerItemOut)
+async def add_more_to_batch(
+    item_id: uuid.UUID, payload: FreezerMoreIn, user: CurrentUser, db: DbSession
+) -> FreezerItemOut:
+    """Put more portions in a batch that is already in the freezer (default 1):
+    one more tub of the same cooking, or a take that turned out not to be. It
+    adds to whatever is there now, so it is safe beside somebody else's take,
+    where a PATCH of `portions` would overwrite it. Food cooked another day is
+    a batch of its own: POST /freezer."""
+    item = await get_item(db, user.household_id, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail=NOT_FOUND)
+    if await add_portions(db, item, payload.portions) is None:
+        still_there = await db.scalar(select(FreezerItem.id).where(FreezerItem.id == item_id))
+        if still_there is None:
+            raise HTTPException(status_code=404, detail=NOT_FOUND)
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"a batch holds at most {MAX_PORTIONS} portions and '{item.label}' would pass that; "
+                "put the rest in as a new batch via POST /freezer"
+            ),
+        )
+    await db.commit()
+    await db.refresh(item)
+    return freezer_item_out(item)
 
 
 @router.delete("/{item_id}", status_code=status.HTTP_204_NO_CONTENT)

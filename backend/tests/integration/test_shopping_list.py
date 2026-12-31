@@ -2,7 +2,10 @@ import json
 import uuid
 
 import pytest
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from app.models import ListItemSource
 from tests.conftest import create_meal, create_plan, create_recipe, get_list, item_by_name, register
 
 JSON = {"Content-Type": "application/json"}  # for bodies httpx's json= would refuse to encode
@@ -203,6 +206,38 @@ class TestAdhocItems:
         shopping = await get_list(auth_client)
         assert item_by_name(shopping, "milk")["quantity"] == 2000
 
+    async def test_adding_something_marked_already_have_shows_it_again(self, auth_client):
+        milk = (await auth_client.post("/shopping-list/items", json={"name": "milk"})).json()
+        path = f"/shopping-list/items/{milk['id']}"
+        await auth_client.patch(path, json={"excluded": True, "checked": True})
+
+        again = await auth_client.post("/shopping-list/items", json={"name": "milk"})
+        assert again.status_code == 201
+        assert (again.json()["id"], again.json()["excluded"], again.json()["checked"]) == (milk["id"], False, False)
+        assert again.json()["staple_needed"] is False  # milk is no staple here
+        assert item_by_name(await get_list(auth_client), "milk") is not None
+
+    async def test_adding_a_staple_says_it_is_needed(self, auth_client):
+        await auth_client.post("/ingredients", json={"name": "olive oil", "is_staple": True})
+        added = (await auth_client.post("/shopping-list/items", json={"name": "olive oil"})).json()
+        assert added["staple_needed"] is True
+        assert item_by_name(await get_list(auth_client), "olive oil") is not None
+
+        # Hidden again in the staples check, and then typed in again.
+        await auth_client.patch(f"/shopping-list/items/{added['id']}", json={"staple_needed": False})
+        assert item_by_name(await get_list(auth_client), "olive oil") is None
+        await auth_client.post("/shopping-list/items", json={"name": "olive oil"})
+        assert item_by_name(await get_list(auth_client), "olive oil") is not None
+
+    async def test_a_replayed_add_does_not_undo_what_was_done_since(self, auth_client):
+        payload = {"id": str(uuid.uuid4()), "name": "milk"}
+        await auth_client.post("/shopping-list/items", json=payload)
+        path = f"/shopping-list/items/{payload['id']}"
+        await auth_client.patch(path, json={"excluded": True, "checked": True})
+        replay = await auth_client.post("/shopping-list/items", json=payload)
+        assert replay.status_code == 200
+        assert (replay.json()["excluded"], replay.json()["checked"]) == (True, True)
+
     async def test_unit_mismatch_stays_separate_lines(self, auth_client, planned_week):
         """Exact-unit merging only: onions by weight and by count do not merge."""
         await auth_client.post("/shopping-list/items", json={"name": "onion", "quantity": 500, "unit": "g"})
@@ -285,7 +320,10 @@ class TestShoppingMode:
 class TestStaples:
     async def test_staples_hidden_by_default_revealed_on_demand(self, auth_client):
         await auth_client.post("/ingredients", json={"name": "olive oil", "is_staple": True})
-        await auth_client.post("/shopping-list/items", json={"name": "olive oil", "quantity": 500, "unit": "ml"})
+        # From a meal: typing a staple in by hand is saying it is needed.
+        meal = await create_meal(auth_client, loose_ingredients=[{"name": "olive oil"}])
+        plan = await create_plan(auth_client)
+        await auth_client.post(f"/plans/{plan['id']}/meals", json={"meal_id": meal["id"]})
         await auth_client.post("/shopping-list/items", json={"name": "milk", "quantity": 1, "unit": "l"})
 
         default_view = await get_list(auth_client)
@@ -435,6 +473,68 @@ class TestArchive:
         assert [item["name"] for item in fresh["items"]] == ["bread"]
 
 
+class TestReplayAfterTheShop:
+    """A phone that lost the answer to an add, and syncs once somebody else has
+    finished the shop (#323)."""
+
+    @pytest.mark.parametrize("finish", ["archive", "clear-basket"])
+    async def test_a_bought_item_does_not_come_back(self, auth_client, finish):
+        add = {"id": str(uuid.uuid4()), "name": "milk"}
+        await auth_client.post("/shopping-list/items", json=add)
+        path = f"/shopping-list/items/{add['id']}"
+        await auth_client.patch(path, json={"checked": True})
+        await auth_client.post(f"/shopping-list/{finish}")
+
+        replay = await auth_client.post("/shopping-list/items", json=add)
+        assert (replay.status_code, replay.json()["id"]) == (200, add["id"])
+        assert (await get_list(auth_client))["items"] == []
+
+        # What the phone queued behind the add is aimed at the id it gets back,
+        # and none of it may be refused, or the app shows an error for it.
+        for change in ({"checked": False}, {"excluded": True}, {"staple_needed": True}):
+            assert (await auth_client.patch(path, json=change)).status_code == 200
+        assert (await auth_client.delete(path)).status_code == 204
+        assert (await get_list(auth_client))["items"] == []
+
+    async def test_an_add_that_merged_into_a_line_is_found_by_its_own_id(self, auth_client):
+        first = (await auth_client.post("/shopping-list/items", json={"name": "milk"})).json()
+        add = {"id": str(uuid.uuid4()), "name": "milk"}
+        await auth_client.post("/shopping-list/items", json=add)
+        await auth_client.post("/shopping-list/archive")
+        replay = await auth_client.post("/shopping-list/items", json=add)
+        assert (replay.status_code, replay.json()["id"]) == (200, first["id"])
+        assert (await get_list(auth_client))["items"] == []
+
+    async def test_the_line_on_the_live_list_wins(self, auth_client, engine):
+        """Two lists can hold one client id: this is the bug's own residue."""
+        add = {"id": str(uuid.uuid4()), "name": "milk"}
+        await auth_client.post("/shopping-list/items", json=add)
+        await auth_client.post("/shopping-list/archive")
+        live = (await auth_client.post("/shopping-list/items", json={"id": str(uuid.uuid4()), "name": "milk"})).json()
+        async with async_sessionmaker(engine)() as db:
+            await db.execute(
+                update(ListItemSource)
+                .where(ListItemSource.item_id == uuid.UUID(live["id"]))
+                .values(client_key=add["id"])
+            )
+            await db.commit()
+        replay = await auth_client.post("/shopping-list/items", json=add)
+        assert (replay.status_code, replay.json()["id"]) == (200, live["id"])
+
+    async def test_another_household_using_the_same_id_adds_its_own(self, client):
+        ours, theirs = [
+            {"Authorization": f"Bearer {(await register(client, email=email))['token']}"}
+            for email in ("ours@example.com", "theirs@example.com")
+        ]
+        add = {"id": str(uuid.uuid4()), "name": "milk"}
+        await client.post("/shopping-list/items", json=add, headers=ours)
+        await client.post("/shopping-list/archive", headers=ours)
+        added = await client.post("/shopping-list/items", json=add, headers=theirs)
+        assert added.status_code == 201
+        assert added.json()["id"] != add["id"]
+        assert len((await client.get("/shopping-list", headers=theirs)).json()["items"]) == 1
+
+
 class TestClearBasket:
     """Finish the shop, but keep what wasn't bought: the other way to start a
     new list. Ticked lines are archived and the rest move across."""
@@ -503,6 +603,18 @@ class TestClearBasket:
             await auth_client.patch(f"/shopping-list/items/{milk['id']}", json={"checked": True})
         ).status_code == 200
         assert item_by_name(await get_list(auth_client), "milk")["checked"] is True
+
+    async def test_an_add_replayed_after_the_shop_follows_its_line(self, auth_client):
+        """Carried over, the line is on the new list with its client key, so
+        the replay finds it there rather than doubling the amount."""
+        add = {"id": str(uuid.uuid4()), "name": "milk", "quantity": 2, "unit": "l"}
+        await auth_client.post("/shopping-list/items", json=add)
+        await auth_client.post("/shopping-list/clear-basket")
+
+        replay = await auth_client.post("/shopping-list/items", json=add)
+        assert (replay.status_code, replay.json()["id"]) == (200, add["id"])
+        (milk,) = (await get_list(auth_client))["items"]
+        assert (milk["id"], milk["quantity"]) == (add["id"], 2000)
 
     async def test_only_this_household_is_touched(self, client):
         ours, theirs = [
