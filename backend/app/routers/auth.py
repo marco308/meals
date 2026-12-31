@@ -51,12 +51,15 @@ from app.schemas.auth import (
 )
 from app.services import entitlements, oauth
 from app.services.accounts import (
+    MembershipChanged,
     WouldEmptyHousehold,
     delete_user,
     household_has_content,
     household_members,
     household_user_count,
     leads_alongside_others,
+    lock_households,
+    lock_membership,
     move_user_to_household,
     withdraw_invites,
 )
@@ -183,6 +186,41 @@ async def claim_invite(db: AsyncSession, invite: HouseholdInvite, user_id: uuid.
         raise HTTPException(status_code=400, detail=INVITE_INVALID)
 
 
+async def household_to_join(db: AsyncSession, invite: HouseholdInvite) -> Household:
+    """The household an invite admits to, locked so that it cannot be deleted
+    while somebody is joining it (#325). If its last member got there first, it
+    took the invite with it, so this is the same 400 as any code that is no
+    longer good.
+
+    Before the first write, and before `claim_invite`: deleting a household
+    locks the household and then its invites, so joining one does too."""
+    households = await lock_households(db, invite.household_id)
+    if invite.household_id not in households:
+        await db.rollback()
+        raise HTTPException(status_code=400, detail=INVITE_INVALID)
+    return households[invite.household_id]
+
+
+#: Two requests about one person's household overlapped, and the other won.
+MEMBERSHIP_CHANGED = (
+    "who is in your household changed while this was being done, so nothing was done. "
+    "Check GET /auth/household, then try again"
+)
+
+
+async def hold_membership(db: AsyncSession, user: User, *other_ids: uuid.UUID) -> dict[uuid.UUID, Household]:
+    """`accounts.lock_membership`, answering 409 for the race it can lose.
+
+    Taken before the checks that decide whether somebody may go (who leads, who
+    is left, whose card is charged), so those stay true until the commit, and
+    after any password check, so no lock is held while bcrypt runs."""
+    try:
+        return await lock_membership(db, user, *other_ids)
+    except MembershipChanged:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=MEMBERSHIP_CHANGED) from None
+
+
 def session_token(user: User) -> AuthToken:
     plain, token_hash = generate_token()
     ttl = timedelta(days=get_settings().session_token_ttl_days)
@@ -264,7 +302,7 @@ async def register(
     password_hash = await hash_password(payload.password)
 
     if invite is not None:
-        household = invite.household
+        household = await household_to_join(db, invite)
     else:
         household = Household(name=payload.household_name or "Home")
         db.add(household)
@@ -795,6 +833,7 @@ async def delete_account(
         if not await verify_password(payload.password, user.password_hash):
             raise HTTPException(status_code=401, detail="that password is incorrect, so nothing was deleted")
         forgive_auth_attempt(request)  # password checked out; not a brute-force attempt
+    await hold_membership(db, user)
     # Every household this card pays for, which is almost always just their own.
     for paid_for in (await db.execute(select(Household).where(Household.billing_user_id == user.id))).scalars():
         _refuse_while_charging(
@@ -909,11 +948,14 @@ async def update_household(payload: HouseholdUpdateIn, user: CurrentUser, db: Db
     nobody has used: an invite speaks for whoever leads the household, and from
     now on that is somebody else. Redeemed ones stay in `GET /auth/invites`.
     """
+    if payload.lead_user_id is not None:
+        # Whoever is being handed the lead must not leave while it happens.
+        await hold_membership(db, user)
     household = await _require_lead(db, user, "rename the household or hand the lead on")
 
     handed_to: uuid.UUID | None = None
     if payload.lead_user_id is not None and payload.lead_user_id != household.lead_user_id:
-        successor = await db.get(User, payload.lead_user_id)
+        successor = await db.get(User, payload.lead_user_id, populate_existing=True)
         if successor is None or successor.household_id != household.id:
             raise HTTPException(
                 status_code=422,
@@ -957,7 +999,8 @@ async def remove_member(user_id: uuid.UUID, user: CurrentUser, db: DbSession) ->
     are, because those belong to the household rather than to a member (Q20).
     Any invite they issued for it that nobody has used is withdrawn.
     """
-    target = await db.get(User, user_id)
+    await hold_membership(db, user)
+    target = await db.get(User, user_id, populate_existing=True)
     if target is None or target.household_id != user.household_id:
         # Same answer either way: a member should not be able to confirm that
         # some id exists somewhere else on this server by asking about it here.
@@ -1078,6 +1121,28 @@ async def list_invites(user: CurrentUser, db: DbSession) -> list[InviteOut]:
     return [InviteOut.model_validate(invite) for invite in result.scalars()]
 
 
+async def _refuse_to_move_on(db: AsyncSession, user: User) -> None:
+    """409 while something ties this person to the household they are in."""
+    if await leads_alongside_others(db, user):
+        # The same rule as leaving, for the same reason: they are still here to
+        # be asked who takes over, so the household must not have one picked.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "you lead your current household, so hand it to another member first — "
+                'PATCH /auth/household with {"lead_user_id": "..."} — and then join theirs'
+            ),
+        )
+    _refuse_while_charging(
+        await db.get(Household, user.household_id),
+        user,
+        you=True,
+        consequence="joining another household now would go on charging you for this one, with no way to stop "
+        "it from there",
+        then="join",
+    )
+
+
 @router.post("/invites/redeem", response_model=UserOut)
 async def redeem_invite(
     payload: InviteRedeemIn, request: Request, user: CurrentUser, db: DbSession, _: None = Depends(auth_rate_limit)
@@ -1107,25 +1172,7 @@ async def redeem_invite(
             detail="that code is for the household you are already in, so redeeming it would do nothing",
         )
 
-    if await leads_alongside_others(db, user):
-        # The same rule as leaving, for the same reason: they are still here to
-        # be asked who takes over, so the household must not have one picked.
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "you lead your current household, so hand it to another member first — "
-                'PATCH /auth/household with {"lead_user_id": "..."} — and then join theirs'
-            ),
-        )
-
-    _refuse_while_charging(
-        await db.get(Household, user.household_id),
-        user,
-        you=True,
-        consequence="joining another household now would go on charging you for this one, with no way to stop "
-        "it from there",
-        then="join",
-    )
+    await _refuse_to_move_on(db, user)
 
     origin_id = user.household_id
     # The last one out collects the household behind them
@@ -1154,6 +1201,14 @@ async def redeem_invite(
                 status_code=401, detail="that password is incorrect, so you are still in your current household"
             )
         forgive_auth_attempt(request)  # password checked out; not a brute-force attempt
+
+    # Everything above was read before the password check, which takes a while.
+    # Held still from here, and asked again: somebody may have joined a caller
+    # who was alone, or a payment arrived.
+    if invite.household_id not in await hold_membership(db, user, invite.household_id):
+        await db.rollback()
+        raise HTTPException(status_code=400, detail=INVITE_INVALID)
+    await _refuse_to_move_on(db, user)
 
     if alone and not payload.force and await household_has_content(db, origin_id):
         raise HTTPException(

@@ -27,6 +27,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.models import AuthToken, Household, OidcFlow, User, UserIdentity
+from app.routers import oidc as oidc_router
 from app.services import oidc as oidc_service
 from tests.conftest import create_recipe, register
 
@@ -237,6 +238,29 @@ class TestFirstSignIn:
         assert response.json()["user"]["household_id"] == owner["user"]["household_id"]
         reused = await client.post("/auth/oidc/start", json={"invite_code": code})
         assert reused.status_code == 400  # spent, and said before the trip
+
+    async def test_an_invite_to_a_household_deleted_meanwhile(self, client, provider, engine, monkeypatch):
+        """#325: the last member deletes their account between this sign-in
+        reading the invite and joining the household it names."""
+        owner = await register(client, email="owner@example.com")
+        invite = await client.post("/auth/invites", json={}, headers={"Authorization": f"Bearer {owner['token']}"})
+        real = oidc_router.email_taken
+
+        async def as_they_leave(db, email):
+            gone = await client.request(
+                "DELETE",
+                "/auth/me",
+                json={"password": "a-strong-password"},
+                headers={"Authorization": f"Bearer {owner['token']}"},
+            )
+            assert gone.json()["household_deleted"] is True
+            return await real(db, email)
+
+        monkeypatch.setattr(oidc_router, "email_taken", as_they_leave)
+        response = await go(client, provider, body={"invite_code": invite.json()["code"]})
+        assert response.status_code == 400, response.text
+        assert "invite code is not valid" in response.json()["detail"]
+        assert await count(engine, User) == 0
 
     async def test_a_bad_invite_is_refused_before_the_trip(self, client, provider):
         response = await client.post("/auth/oidc/start", json={"invite_code": "AAAA-BBBB-CCCC"})

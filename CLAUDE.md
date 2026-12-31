@@ -119,6 +119,10 @@ instrumentation a new feature usually needs.
   spent by `_claim_invite`, one conditional `UPDATE … WHERE accepted_at IS NULL`
   in the same transaction as the account or move it pays for. Never a read
   followed by a write, which lets every request that read it first through.
+  Anything that adds or removes a member, or acts on a count of them, first
+  takes `accounts.lock_households` (or `lock_membership`, #325), before its
+  first write and after any bcrypt: without it somebody can join between "is
+  anybody left?" and the delete, and be deleted too.
 - **Account lifecycle** (Q20, `services/accounts.py`). Deleting the last member
   of a household deletes the household's data; deleting anyone else deletes only
   them. The order of deletes is load-bearing — `household_id` columns carry no

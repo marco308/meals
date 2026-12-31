@@ -71,6 +71,7 @@ from app.routers.auth import (
     claim_invite,
     email_taken,
     find_invite_by_hash,
+    household_to_join,
     purge_expired_sessions,
     send_verification_code,
     session_token,
@@ -575,7 +576,7 @@ async def _new_account(
         raise
 
     if invite is not None:
-        household = invite.household
+        household = await household_to_join(db, invite)
     else:
         household = Household(name=trip.household_name or "Home")
         db.add(household)

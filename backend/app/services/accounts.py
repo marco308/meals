@@ -113,6 +113,61 @@ async def withdraw_invites(db: AsyncSession, household_id: uuid.UUID, issued_by:
     )
 
 
+class MembershipChanged(Exception):
+    """The person this request is about is not in the household it read them
+    in: another request moved or deleted them before this one got its turn."""
+
+
+async def lock_households(db: AsyncSession, *household_ids: uuid.UUID) -> dict[uuid.UUID, Household]:
+    """Hold these households' guest lists still until the transaction ends, and
+    return the ones that still exist, as they are now.
+
+    Every path that adds or removes a member, or decides something from who is
+    in a household, takes this first (#325). Without it, "is anybody left?" and
+    the delete that follows are two statements, and somebody could join between
+    them and be deleted with the household, or two people could each count the
+    other and leave a household behind with nobody in it.
+
+    Locked in id order, so two requests that both need the same two households
+    queue instead of deadlocking. That only holds if nothing else is locked
+    yet, so it comes before the first write.
+
+    `FOR NO KEY UPDATE` is the lock on Postgres, where the UPDATE after it adds
+    nothing. That strength, and not a plain FOR UPDATE, because it is enough
+    for callers of this (and the billing webhook) to exclude each other, while
+    a housemate adding a recipe, whose foreign key locks the row for sharing,
+    is not held up by it or deadlocked with it. SQLite has no row locks and
+    drops the clause, so there the UPDATE is the lock: it takes the one write
+    lock, and whoever comes second waits at this line and then reads what the
+    first committed.
+    """
+    ids = set(household_ids)
+    await db.execute(
+        select(Household.id).where(Household.id.in_(ids)).order_by(Household.id).with_for_update(key_share=True)
+    )
+    await db.execute(
+        update(Household)
+        .where(Household.id.in_(ids))
+        .values(name=Household.name)
+        .execution_options(synchronize_session=False)
+    )
+    result = await db.execute(select(Household).where(Household.id.in_(ids)).execution_options(populate_existing=True))
+    return {household.id: household for household in result.scalars()}
+
+
+async def lock_membership(db: AsyncSession, user: User, *other_ids: uuid.UUID) -> dict[uuid.UUID, Household]:
+    """`lock_households` for the household `user` is in (and any others the
+    caller is about to touch), then make sure they are still in it. The user is
+    re-read, so everything decided after this is decided on what is true now.
+    Raises `MembershipChanged` if they have been moved or deleted since."""
+    household_id = user.household_id
+    households = await lock_households(db, household_id, *other_ids)
+    current = await db.get(User, user.id, populate_existing=True)
+    if current is None or current.household_id != household_id or household_id not in households:
+        raise MembershipChanged
+    return households
+
+
 class WouldEmptyHousehold(Exception):
     """The move would leave nobody behind, which collects the household, and
     the caller was not cleared to delete it. Only a race gets here: the caller
@@ -145,6 +200,8 @@ async def move_user_to_household(
     origin_id = user.household_id
     if origin_id == target_household_id:
         raise ValueError("move_user_to_household called with the household the user is already in")
+    if target_household_id not in await lock_membership(db, user, target_household_id):
+        raise MembershipChanged
 
     successor = await next_lead(db, origin_id, excluding=user.id)
     if successor is None and not may_collect:
@@ -182,7 +239,12 @@ async def delete_household_data(db: AsyncSession, household_id: uuid.UUID) -> No
     Children with `ondelete="CASCADE"` (recipe_ingredients, meal_recipes,
     meal_ingredients, plan_meals, list_items, list_item_sources) go with their
     parents and aren't repeated here.
+
+    Everybody in the household goes with it, so it takes the lock itself
+    rather than trusting every caller to have: anyone still joining either is
+    in before this and was counted, or finds the household gone.
     """
+    await lock_households(db, household_id)
     # Cooked history first: its meal/recipe/plan_meal columns are SET NULL, so
     # leaving it until later would blank them out row by row for no reason.
     await db.execute(delete(CookedEvent).where(CookedEvent.household_id == household_id))
@@ -232,8 +294,12 @@ async def delete_user(db: AsyncSession, user: User) -> bool:
     belongs to the household rather than to them — `Recipe.created_by`,
     `CookedEvent.created_by` and `HouseholdInvite.accepted_by_user_id` are all
     SET NULL, so "cooked 12×" survives the cook leaving. Their tokens cascade.
+
+    Counted under the household's lock, so nobody can join between the count
+    and the delete. `MembershipChanged` if the account has already gone.
     """
     household_id = user.household_id
+    await lock_membership(db, user)
     if await household_user_count(db, household_id) <= 1:
         await delete_household_data(db, household_id)
         return True
