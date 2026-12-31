@@ -428,3 +428,12 @@ def test_nothing_needs_a_secure_context(tmp_path):
     assert all(
         re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", one) for one in made
     )
+
+
+# ── the assistant's token (#345) ──
+
+
+def test_a_new_assistant_token_keeps_automatic_preparation():
+    """PUT /household/assistant takes a missing auto_prepare as off."""
+    source = (WEB / "settings.js").read_text()
+    assert 'auto_prepare: auto ? auto.checked : data.get("auto_prepare") === "on"' in source

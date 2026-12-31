@@ -312,10 +312,14 @@ export const renderSettings = page(async (root) => {
     renderSettings(root);
   });
   onForm("[data-assistant]", async (data) => {
+    // PUT replaces the lot, and what it isn't told about preparing recipes
+    // automatically it takes as off. Once an assistant is set up that switch
+    // is outside this form, so a new token carries what it says now (#345).
+    const auto = root.querySelector("[data-assistant-auto]");
     const body = {
       url: data.get("url").trim(),
       token: data.get("token").trim(),
-      auto_prepare: data.get("auto_prepare") === "on",
+      auto_prepare: auto ? auto.checked : data.get("auto_prepare") === "on",
     };
     await api("/household/assistant", { method: "PUT", body });
     toast("✨ Assistant saved. Cook mode can ask it to write a recipe's steps now.", "ok");
