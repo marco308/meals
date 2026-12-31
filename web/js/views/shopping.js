@@ -3,7 +3,7 @@
 // is optimistic — the strike-through should never wait for a round trip.
 
 import { api, invalidateAisles } from "../api.js";
-import { action, chooseDialog, emptyState, fmtDate, html, onSubmit, page, render, skeleton, toast } from "../dom.js";
+import { action, chooseDialog, emptyState, fmtDate, html, onSubmit, page, render, skeleton, toast, uuid } from "../dom.js";
 import { parseQuick } from "../units.js";
 
 let staplesMode = false;
@@ -208,7 +208,7 @@ function bind(root, list, markets) {
     const text = data.get("q").trim();
     if (!text) return;
     // A refusal is shown as it is, e.g. the metric-units guidance.
-    await api("/shopping-list/items", { method: "POST", body: { ...parseQuick(text), id: crypto.randomUUID() } });
+    await api("/shopping-list/items", { method: "POST", body: { ...parseQuick(text), id: uuid() } });
     addForm.q.value = "";
     renderShopping(root);
   });
@@ -324,7 +324,7 @@ function renderStaplesCheck(root, list) {
     if (!name) return;
     const ingredient = await api("/ingredients", { method: "POST", body: { name, is_staple: true } });
     if (!list.items.some((i) => i.ingredient_id === ingredient.id)) {
-      await api("/shopping-list/items", { method: "POST", body: { name, id: crypto.randomUUID() } });
+      await api("/shopping-list/items", { method: "POST", body: { name, id: uuid() } });
     }
     addForm.q.value = "";
     toast(`${ingredient.name} is a staple.`, "ok");

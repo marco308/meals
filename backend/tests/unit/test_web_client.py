@@ -413,3 +413,18 @@ def test_a_demo_link_registers_nobody_on_an_ordinary_server():
     demo = _block(WEB / "login.js", "export async function startDemo(button = null) {")
     check, register = demo.find("if (!config?.demo_mode) {"), demo.find('api("/auth/register"')
     assert -1 < check < register, "startDemo has to ask whether this is a demo server before it makes an account"
+
+
+# ── plain http (#344) ──
+
+
+def test_nothing_needs_a_secure_context(tmp_path):
+    """crypto.randomUUID is missing on http://192.168.x.x, where a self-hosted
+    server often lives, and it broke adding to the shopping list."""
+    for path in JS.rglob("*.js"):
+        assert "crypto.randomUUID(" not in path.read_text(), f"{path.name}: use dom.js uuid()"
+    made = _run_js(tmp_path, "dom.js", "out(Array.from({ length: 200 }, m.uuid));")
+    assert len(set(made)) == 200
+    assert all(
+        re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", one) for one in made
+    )

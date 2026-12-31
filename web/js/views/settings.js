@@ -23,7 +23,7 @@
 // where they left off when it comes back (sso.js `after`).
 
 import { aisles, api, download, invalidateAisles, session } from "../api.js";
-import { action, confirmDialog, fmtDate, fmtRel, html, onSubmit, openDialog, page, parseUtc, render, skeleton, toast } from "../dom.js";
+import { action, confirmDialog, copyText, fmtDate, fmtRel, html, onSubmit, openDialog, page, parseUtc, render, skeleton, toast } from "../dom.js";
 import { goToProvider, takeAfter } from "../sso.js";
 
 export const renderSettings = page(async (root) => {
@@ -1079,9 +1079,10 @@ function revealDialog(title, secret, note) {
     <div class="dialog-actions"><button class="btn" data-x>Done</button></div>
   `);
   dialog.querySelector("[data-x]").onclick = () => dialog.close();
-  dialog.querySelector("[data-copy]").onclick = async (event) => {
-    await navigator.clipboard.writeText(secret);
-    event.target.textContent = "Copied ✓";
+  const copy = dialog.querySelector("[data-copy]");
+  copy.onclick = async () => {
+    if (await copyText(secret, dialog.querySelector(".code-reveal"))) copy.textContent = "Copied ✓";
+    else toast("This browser won't copy it for you. It's selected, so press Ctrl+C (⌘C on a Mac).", "error");
   };
 }
 

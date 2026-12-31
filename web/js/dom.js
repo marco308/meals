@@ -117,6 +117,29 @@ export function onSubmit(form, work) {
   };
 }
 
+// crypto.randomUUID and navigator.clipboard only exist on https and localhost,
+// and a self-hosted server is often plain http on the home network (#344).
+// getRandomValues is there everywhere.
+export function uuid() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // the RFC 4122 variant
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return hex.replace(/^(.{8})(.{4})(.{4})(.{4})/, "$1-$2-$3-$4-");
+}
+
+/** Copy `text`, which `shown` displays. Without a clipboard to write to, it is
+ *  selected instead and copied the old way, or left selected to copy by hand. */
+export async function copyText(text, shown) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    window.getSelection().selectAllChildren(shown);
+    return document.execCommand("copy");
+  }
+}
+
 export function debounce(fn, ms = 250) {
   let timer;
   return (...args) => {
