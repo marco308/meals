@@ -22,6 +22,57 @@ The API contract is additive-only (see CLAUDE.md), so **Removed** and
 
 Nothing yet.
 
+## 2026-12-31: twenty-nine bug fixes
+
+Released as **1.19.0**. **One migration** (`e5b90c3f7a16`): one active shopping
+list per household, kept by an index. A household with two keeps the older, the
+one the app shows, and the other's lines move onto it with their ids. Safe under
+a start-first rollout. One new endpoint. The iPhone app's fixes (#347 to #353,
+and its halves of #322 and #338) wait for its next build.
+
+### Added
+
+- **`POST /freezer/{id}/add`** puts more portions in a batch, whatever the count
+  is by then. The web's "+1" uses it, so it can't undo somebody else's change.
+
+### Changed
+
+- **An assistant asks which one you mean.** A blank name, or one that fits
+  several things, is refused with the candidates listed, where the MCP tools
+  used to act on the first match. Ids are accepted. `update_meal` changes
+  nothing if something it is told to remove or scale isn't in the meal (#320).
+- **A quick-recipe filter leaves out recipes with no times** (#333).
+
+### Fixed
+
+- **Shopping list.** Adding a staple, or something marked "already have", shows
+  it (#322). An add replayed after "Finish shop" no longer comes back on the new
+  list (#323). On the web, "6 eggs" and "2 red onions" are read as counts (#338).
+- **Two people at once.** Freezer counts, cooked meals and "Finish shop" are
+  settled by the database, so neither phone's press is lost or counted twice
+  (#324). Somebody joining a household as its last member leaves is not deleted
+  with it (#325).
+- **Recipes.** Reparsing keeps an edit saved while the page was being read
+  (#321). Searching for "%" or "_" finds just that (#333).
+- **Accounts.** A sign-in through an identity provider that a limit refuses goes
+  back to the app with the reason (#327). Coming back after the warning email
+  saves an unused account, even if you sign straight out (#328).
+- **Billing.** A second subscription is refused for as long as the first is open
+  (#326). A webhook's change and its ledger row are one commit, and dunning
+  records each email as it goes (#331).
+- **Three requests that were a 500** are a 401, a 400 and a 422: a token revoked
+  mid-request, very deeply nested JSON, and text holding a NUL (#332).
+- **Backups.** A weekly copy whose upload failed is sent again on the next run,
+  and a failed run cleans up after itself (#335).
+- **The web app.** Slow pages can't draw over the one you moved to (#339),
+  failures say so and can be retried (#340), dialogs and forms no longer hang or
+  submit by accident (#341), renaming a meal keeps its scale (#342), a demo link
+  makes no account on an ordinary server (#343), adding and copying work over
+  plain http (#344), a new assistant token keeps automatic preparation on
+  (#345), and a phone can sign out, with names for screen readers (#346).
+- **Method amounts match a food by what it is**, not by any word of its name, so
+  "sauce" alone no longer picks one (#365).
+
 ## 2026-12-30: amounts in the method
 
 Released as **1.18.0**. **No migrations.** One new response field.
