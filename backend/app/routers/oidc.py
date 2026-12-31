@@ -441,6 +441,13 @@ async def callback(request: Request, background: BackgroundTasks, db: DbSession)
         await db.rollback()
         log_event("oidc.refused", intent=trip.intent, status=exc.status_code)
         outcome = {"error": str(exc.detail), "error_status": exc.status_code}
+    except (limits.InstanceFull, limits.LimitExceeded) as exc:
+        # Domain errors that `main.py` answers as JSON everywhere else, but
+        # here a browser is waiting to go back to the app, not a client that
+        # can read one.
+        await db.rollback()
+        log_event("oidc.refused", intent=trip.intent, status=exc.status_code)
+        outcome = {"error": exc.detail, "error_status": exc.status_code}
     await db.execute(
         update(OidcFlow).where(OidcFlow.id == trip.id).values(**outcome).execution_options(synchronize_session=False)
     )

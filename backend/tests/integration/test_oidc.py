@@ -239,6 +239,43 @@ class TestFirstSignIn:
         reused = await client.post("/auth/oidc/start", json={"invite_code": code})
         assert reused.status_code == 400  # spent, and said before the trip
 
+    async def test_a_full_server_says_so_in_the_app(self, client, provider, engine, settings_override):
+        """#327: the refusal used to be the API's JSON, at the callback."""
+        await register(client, email="owner@example.com")
+        settings_override(MAX_HOUSEHOLDS="1")
+        response = await go(client, provider)  # which asserts the redirect back
+        assert response.status_code == 503, response.text
+        assert "household" in response.json()["detail"]
+        assert await count(engine, User) == 1
+        assert await count(engine, UserIdentity) == 0
+
+    async def test_a_full_household_says_so_in_the_app_and_keeps_the_code(
+        self, client, provider, engine, settings_override
+    ):
+        owner = await register(client, email="owner@example.com")
+        invite = await client.post("/auth/invites", json={}, headers={"Authorization": f"Bearer {owner['token']}"})
+        settings_override(LIMITS_OVERRIDES='{"ceiling": {"members": 1}}')
+        body = {"invite_code": invite.json()["code"]}
+        refused = await go(client, provider, body=body)
+        assert refused.status_code == 403, refused.text
+        assert "at most 1 member" in refused.json()["detail"]
+        assert await count(engine, User) == 1
+        settings_override(LIMITS_OVERRIDES="{}")
+        assert (await go(client, provider, body=body)).status_code == 200
+
+    async def test_a_full_server_sends_the_iphone_app_back_to_itself(self, client, provider, settings_override):
+        await register(client, email="owner@example.com")
+        settings_override(MAX_HOUSEHOLDS="1")
+        secret = "an-app-secret-of-at-least-32-characters"
+        binding = {"client": "ios", "app_verifier_hash": hashlib.sha256(secret.encode()).hexdigest()}
+        started = await client.post("/auth/oidc/start", json=binding)
+        code, state = provider.approve(started.json()["authorization_url"])
+        back = await client.get("/auth/oidc/callback", params={"code": code, "state": state})
+        assert back.status_code == 303
+        handoff = back.headers["location"].removeprefix("yamp://sso/")
+        answer = await client.post("/auth/oidc/complete", json={"handoff": handoff, "app_verifier": secret})
+        assert answer.status_code == 503
+
     async def test_an_invite_to_a_household_deleted_meanwhile(self, client, provider, engine, monkeypatch):
         """#325: the last member deletes their account between this sign-in
         reading the invite and joining the household it names."""
