@@ -392,3 +392,15 @@ def test_the_web_knows_the_units_the_server_does():
 def test_quick_add_reads_what_was_typed(tmp_path, typed, name, quantity, unit):
     body = _run_js(tmp_path, "units.js", f"out(m.parseQuick({json.dumps(typed)}));")
     assert (body["name"], body.get("quantity"), body.get("unit")) == (name, quantity, unit)
+
+
+# ── a meal's scale (#342) ──
+
+
+def test_a_meal_sends_portions_only_when_they_were_changed():
+    """The portions shown are the scale rounded, so sending them back with a
+    rename changed the scale (×1.3 of a recipe for 4 came back as ×1.25)."""
+    source = (WEB / "meals.js").read_text()
+    assert "const rescaled = (entry) => entry.servings && entry.wanted !== entry.shown;" in source
+    assert re.search(r"rescaled\(entry\)\s*\? \{ recipe_id: entry\.recipe_id, servings: entry\.wanted \}", source)
+    assert "{ recipe_id: entry.recipe_id, scale: entry.scale }" in source
