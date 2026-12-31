@@ -144,7 +144,7 @@ async def _call(method: str, url: str, **kwargs) -> tuple[int, dict]:
         raise _unreachable("unreachable") from exc
     try:
         data = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     if not isinstance(data, dict):
         if status >= 400:
@@ -317,7 +317,7 @@ def _truthy(value: object) -> bool:
 def _clean(value: object, limit: int) -> str | None:
     if not isinstance(value, str):
         return None
-    value = " ".join(value.split())
+    value = " ".join(value.replace("\x00", "").split())  # no NUL: Postgres can't store one
     return value[:limit] or None
 
 
@@ -405,7 +405,7 @@ async def identify(
     if not isinstance(presented, str) or not secrets.compare_digest(presented, nonce):
         raise _invalid("nonce")
     subject = claims["sub"]
-    if not isinstance(subject, str) or not subject or len(subject) > 255:
+    if not isinstance(subject, str) or not subject or len(subject) > 255 or "\x00" in subject:
         raise _invalid("subject")
 
     if signed_in_since is not None:

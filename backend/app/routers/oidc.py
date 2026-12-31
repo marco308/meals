@@ -360,6 +360,8 @@ def _to_app(handoff: str, client: str | None = None) -> RedirectResponse:
 
 
 def _provider_refused(error: str, description: str | None) -> oidc.OidcError:
+    # Kept on the trip for the app to read, and Postgres can't store a NUL.
+    error, description = error.replace("\x00", ""), (description or "").replace("\x00", "")
     if error == "access_denied":
         message = f"signing in at {_name()} was cancelled, so nothing happened"
     elif error == "login_required":

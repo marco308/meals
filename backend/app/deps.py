@@ -7,8 +7,9 @@ from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.config import get_settings
 from app.database import get_db
@@ -29,6 +30,20 @@ _bearer = HTTPBearer(auto_error=False)
 AUTHENTICATING_KINDS = ("session", "api", "oauth")
 
 
+#: How stale `last_used_at` may get before a request writes it again. It is
+#: read as "when was this last used" in days or in words, so a write and a
+#: commit on every request, reads included, bought nothing.
+LAST_USED_GRANULARITY = timedelta(minutes=1)
+
+
+def _token_refused() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="invalid or revoked token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
 async def get_current_user(
     request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
@@ -46,11 +61,7 @@ async def get_current_user(
     )
     token = result.scalar_one_or_none()
     if token is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="invalid or revoked token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        raise _token_refused()
     now = datetime.now(UTC)
     if token.expires_at is not None and as_aware(token.expires_at) < now:
         raise HTTPException(
@@ -58,7 +69,22 @@ async def get_current_user(
             detail="token expired; log in again or create a new API token",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    token.last_used_at = now
+    if token.user is None or token.user.household is None:  # the account was deleted between those reads
+        raise _token_refused()
+    if token.last_used_at is None or now - as_aware(token.last_used_at) >= LAST_USED_GRANULARITY:
+        # A plain UPDATE, because a sign-out or a password change can delete
+        # the row after it was read: that is no rows, and a 401, where the ORM
+        # raised and the caller got a 500 (#332).
+        touched = await db.execute(
+            update(AuthToken)
+            .where(AuthToken.id == token.id)
+            .values(last_used_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        if touched.rowcount != 1:
+            await db.rollback()
+            raise _token_refused()
+        set_committed_value(token, "last_used_at", now)
     if token.user.household.reap_warned_at is not None:
         await came_back(db, token.user.household_id)
     await db.commit()
@@ -149,6 +175,67 @@ def sign_in_again(action: str) -> str:
         f"confirmed by signing in there again instead. Do that (POST /auth/oidc/reauth; on the web, the button "
         f"beside this) and try again within {int(REAUTH_WINDOW.total_seconds() // 60)} minutes"
     )
+
+
+# -------------------------------------------------------------- text it can store
+
+
+def _nul_in(value: object) -> str | None:
+    """Where in some parsed JSON there is a NUL character, as a path a caller
+    can read ("ingredients.0.name"), or None. A loop rather than recursion,
+    since how deep it nests is the caller's choice."""
+    waiting: list[tuple[str, object]] = [("", value)]
+    while waiting:
+        where, item = waiting.pop()
+        where = where[:100]  # or a deeply nested body makes a very long path
+        if isinstance(item, str):
+            if "\x00" in item:
+                return where or "the body"
+        elif isinstance(item, dict):
+            if any("\x00" in key for key in item):
+                return where or "the body"
+            waiting += [(f"{where}.{key}" if where else key, child) for key, child in item.items()]
+        elif isinstance(item, list):
+            waiting += [(f"{where}.{index}" if where else str(index), child) for index, child in enumerate(item)]
+    return None
+
+
+#: Where a browser is looking at a page, or on its way back to one, so this
+#: API's JSON would be a dead end. These check what they keep for themselves.
+_ANSWERS_ITSELF = ("/oauth/", "/auth/oidc/callback")
+
+
+async def refuse_nul(request: Request) -> None:
+    """422 for text holding a NUL character, on every route (`main.py`).
+
+    A Postgres text column cannot store one, nor can a query compare with one,
+    so on Postgres each was a 500 from whichever statement met it first, while
+    SQLite took it. Nobody types one. Said here, for the whole body, the query
+    and the path, rather than on a string type each schema has to remember to
+    use (#332): a field added later is covered without knowing this exists.
+
+    The body is the one FastAPI has already parsed for the route. A route that
+    reads its own (the billing webhook, OAuth's forms, a photo) is left to it.
+    """
+    if request.url.path.startswith(_ANSWERS_ITSELF):
+        return
+    where = next((name for name, value in request.query_params.multi_items() if "\x00" in name + value), None)
+    if where is None and "\x00" in request.url.path:
+        where = "the URL"
+    if where is None and hasattr(request, "_json"):
+        raw = await request.body()  # read and kept already
+        # The escape, or a body in UTF-16, which is full of them: everything
+        # else is waved through without being walked.
+        if b"\\u0000" in raw or b"\x00" in raw:
+            where = _nul_in(await request.json())
+    if where is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"{where!a} contains a NUL character (\\u0000), which can't be stored. Remove it and send the "
+                "request again"
+            ),
+        )
 
 
 # ---------------------------------------------------------------- rate limiting

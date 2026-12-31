@@ -739,6 +739,11 @@ price on it, and the listing rests on 3.1.3(f). Because there is no iOS job in
 CI, that absence is asserted from `tests/unit/test_app_store_metadata.py`
 alongside the metadata lint.
 
+**No text holding a NUL gets past the edge** (#332): `deps.refuse_nul` is a
+dependency of the whole app, because a Postgres text column can't store one and
+a 500 in the offline queue is retried for ever. A schema doesn't have to think
+about it; a route that parses its own body does.
+
 ## Testing
 
 `backend/tests/conftest.py` pins `DATABASE_URL` to in-memory SQLite and

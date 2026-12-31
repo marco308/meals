@@ -147,7 +147,7 @@ async def register(request: Request, _: Annotated[None, Depends(auth_rate_limit)
     no table of strangers' registrations to cap or expire."""
     try:
         metadata = await request.json()
-    except ValueError:
+    except (ValueError, RecursionError):  # not JSON, or nested past what the parser will follow
         metadata = None
     try:
         body = oauth.register_client(metadata)
@@ -379,7 +379,8 @@ async def approve(request: Request, db: DbSession) -> Response:
         auth_rate_limit(request)  # a password check, so the brute-force surface
     except HTTPException:
         return _consent_page(client, params, error="Too many sign-in attempts from here; wait a minute and try again.")
-    email = params.get("email", "").strip().lower()
+    # A NUL is in nobody's address, and Postgres won't take one in a query.
+    email = params.get("email", "").replace("\x00", "").strip().lower()
     user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none() if email else None
     # An unknown address pays for a check too, so the answer's timing says
     # nothing about which addresses have accounts.

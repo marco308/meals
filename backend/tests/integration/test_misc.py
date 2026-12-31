@@ -491,3 +491,39 @@ class TestValidation:
         assert response.json() == {
             "detail": [{"type": "missing", "loc": ["body", "title"], "msg": "Field required", "input": {"servings": 4}}]
         }
+
+
+class TestTextWithANulInIt:
+    """#332: Postgres can't store a NUL in text or compare with one, so each of
+    these was a 500 there, while SQLite (and so this suite) took it."""
+
+    @pytest.mark.parametrize(
+        ("path", "body", "where"),
+        [
+            ("/shopping-list/items", {"name": "mi\x00lk", "quantity": 1, "unit": "l"}, "'name'"),
+            ("/recipes", {"title": "Chilli", "instructions": "Stir.\x00"}, "'instructions'"),
+            ("/recipes", {"title": "Chilli", "ingredients": [{"name": "be\x00an"}]}, "'ingredients.0.name'"),
+            ("/auth/tokens", {"label": "\x00"}, "'label'"),
+        ],
+    )
+    async def test_in_a_body(self, auth_client, path, body, where):
+        response = await auth_client.post(path, json=body)
+        assert response.status_code == 422, response.text
+        # One sentence, like every refusal the API writes itself: a phone's
+        # queue drops the op and shows it (Q11), where a 500 is kept for ever.
+        assert response.json()["detail"].startswith(f"{where} contains a NUL character")
+
+    async def test_in_a_new_accounts_name(self, client):
+        body = {"email": "a@example.com", "password": "a-strong-password", "display_name": "a\x00b"}
+        assert (await client.post("/auth/register", json=body)).status_code == 422
+
+    async def test_in_a_query_or_a_path(self, auth_client):
+        response = await auth_client.get("/recipes", params={"q": "chi\x00lli"})
+        assert response.status_code == 422
+        assert response.json()["detail"].startswith("'q' contains a NUL")
+        assert (await auth_client.get("/L/%00")).status_code == 422
+
+    async def test_a_backslash_that_only_looks_like_one_is_kept(self, auth_client):
+        response = await auth_client.post("/recipes", json={"title": "Chilli", "instructions": r"Not \u0000 one"})
+        assert response.status_code == 201, response.text
+        assert response.json()["instructions"] == r"Not \u0000 one"

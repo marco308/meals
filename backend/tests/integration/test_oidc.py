@@ -336,6 +336,22 @@ class TestFirstSignIn:
         assert "link Authentik under Settings" in response.json()["detail"]
         assert await count(engine, UserIdentity) == 0
 
+    async def test_a_nul_in_what_the_provider_says_is_dropped(self, client, provider):
+        """Postgres can't store one, and nobody's name has one (#332)."""
+        response = await go(client, provider, name="Ali\x00ce")
+        assert response.status_code == 200, response.text
+        assert response.json()["user"]["display_name"] == "Alice"
+
+    async def test_a_nul_in_the_providers_refusal_is_dropped(self, client, provider):
+        started = await client.post("/auth/oidc/start", json={})
+        _, state = provider.approve(started.json()["authorization_url"])
+        params = {"state": state, "error": "server_error", "error_description": "bro\x00ken"}
+        back = await client.get("/auth/oidc/callback", params=params)
+        assert back.status_code == 303, back.text
+        handoff = back.headers["location"].removeprefix("/app/#/sso/")
+        answer = await client.post("/auth/oidc/complete", json={"handoff": handoff})
+        assert "(server_error: broken)" in answer.json()["detail"]
+
     async def test_no_email_means_no_account(self, client, provider):
         response = await go(client, provider, email=None)
         assert response.status_code == 422
