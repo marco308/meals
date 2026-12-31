@@ -321,6 +321,25 @@ class TestIngest:
 
 
 class TestBrowseAndEdit:
+    async def test_a_wildcard_in_a_search_is_just_a_character(self, auth_client):
+        for title in ("2% milk pudding", "Rice pudding", "snake_case cake"):
+            await create_recipe(auth_client, title=title)
+
+        async def found(search: str) -> list[str]:
+            return [r["title"] for r in (await auth_client.get("/recipes", params={"search": search})).json()]
+
+        assert await found("%") == ["2% milk pudding"]
+        assert await found("2% MILK") == ["2% milk pudding"]
+        assert await found("_") == ["snake_case cake"]
+        assert await found("/") == []  # what escapes the others is searched for too
+
+    async def test_the_time_filter_leaves_out_recipes_with_no_times(self, auth_client):
+        await create_recipe(auth_client, title="No idea")
+        await create_recipe(auth_client, title="Quick", cook_minutes=5)
+        await create_recipe(auth_client, title="No cooking at all", prep_minutes=0, cook_minutes=0)
+        quick = await auth_client.get("/recipes", params={"max_total_minutes": 5})
+        assert [r["title"] for r in quick.json()] == ["No cooking at all", "Quick"]
+
     async def test_search_and_filters(self, auth_client):
         await create_recipe(auth_client, title="Spaghetti Bolognese", tags=["italian"], cook_minutes=45)
         await create_recipe(auth_client, title="Quick Stir-fry", tags=["asian"], cook_minutes=15, prep_minutes=10)

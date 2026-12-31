@@ -50,6 +50,13 @@ class TestIngredients:
         )
         assert response.status_code == 404
 
+    async def test_a_wildcard_in_a_search_is_just_a_character(self, auth_client):
+        for name in ("2% milk", "milk"):
+            await auth_client.post("/ingredients", json={"name": name})
+        for search, expected in (("2%", ["2% milk"]), ("%", ["2% milk"]), ("_", []), ("MILK", ["2% milk", "milk"])):
+            found = await auth_client.get("/ingredients", params={"search": search})
+            assert [i["name"] for i in found.json()] == expected
+
     async def test_search_and_staples_filter(self, auth_client):
         await auth_client.post("/ingredients", json={"name": "salt", "is_staple": True})
         await auth_client.post("/ingredients", json={"name": "salted butter"})

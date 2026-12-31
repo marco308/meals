@@ -92,6 +92,13 @@ def _ask_assistant_if_wanted(request: Request, db: DbSession, user, recipe: Reci
     assistant.schedule(db.bind, recipe.id, fingerprint, base_url(request))
 
 
+def _takes_at_most(recipe: Recipe, minutes: int) -> bool:
+    """Whether the times a recipe states add up to no more than this. One that
+    states neither might take all day, so it is no answer to "something quick"."""
+    known = [part for part in (recipe.prep_minutes, recipe.cook_minutes) if part is not None]
+    return bool(known) and sum(known) <= minutes
+
+
 def _sort_order(sort: str) -> tuple:
     """Title is always the tiebreak so ordering is stable across requests."""
     if sort == "most_cooked":
@@ -220,7 +227,9 @@ async def list_recipes(
     db: DbSession,
     search: str | None = Query(default=None, max_length=300),
     tag: str | None = Query(default=None, max_length=50),
-    max_total_minutes: int | None = Query(default=None, ge=1),
+    max_total_minutes: int | None = Query(
+        default=None, ge=1, description="prep plus cook time; a recipe that states neither is left out"
+    ),
     sort: Literal["title", "most_cooked", "least_recently_cooked"] = Query(
         default="title",
         description=(
@@ -231,13 +240,13 @@ async def list_recipes(
 ) -> list[RecipeSummary]:
     query = select(Recipe).where(Recipe.household_id == user.household_id).order_by(*_sort_order(sort))
     if search:
-        query = query.where(Recipe.title.ilike(f"%{search}%"))
+        query = query.where(Recipe.title.icontains(search, autoescape=True))
     result = await db.execute(query)
     recipes = list(result.scalars())
     if tag:
         recipes = [r for r in recipes if any(t.lower() == tag.lower() for t in (r.tags or []))]
     if max_total_minutes is not None:
-        recipes = [r for r in recipes if ((r.prep_minutes or 0) + (r.cook_minutes or 0)) <= max_total_minutes]
+        recipes = [r for r in recipes if _takes_at_most(r, max_total_minutes)]
     return [recipe_summary(recipe) for recipe in recipes]
 
 
