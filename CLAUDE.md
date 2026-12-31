@@ -266,7 +266,8 @@ instrumentation a new feature usually needs.
   charged.
 - **Offline sync contract** (Q11). Clients may supply the `id` on ad-hoc adds;
   `ListItemSource.client_key` makes a replayed POST a no-op (returns 200, not
-  201), and item ids are honoured unless already taken. iOS
+  201) on whichever of the household's lists the line is now, archived ones
+  included, and item ids are honoured unless already taken. iOS
   `ShoppingListStore` renders *server truth + queued `PendingOp`s*, persists
   both to disk, and replays ops in order — changes there must preserve
   idempotency and id-remapping. Only a refusal the API itself wrote drops an

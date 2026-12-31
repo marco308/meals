@@ -15,7 +15,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Iterable
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import case, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Ingredient, ListItem, ListItemSource, Meal, PlanMeal, ShoppingList
@@ -141,25 +141,38 @@ async def remove_meal_contributions(db: AsyncSession, shopping_list: ShoppingLis
     await db.flush()
 
 
+async def find_replayed_add(db: AsyncSession, household_id: uuid.UUID, client_id: uuid.UUID) -> ListItem | None:
+    """The line an ad-hoc add with this client id already landed on, whichever
+    of the household's lists that line is on now.
+
+    Not only the active one: a phone that lost the answer and syncs after
+    somebody finished the shop is replaying an add that was made, and shopped
+    for or dropped, with the list it was on (#323). A line "Finish shop" carried
+    over took its contributions along, so it is found where it is. Should the
+    id be on two lists, as this once allowed, the live one is the answer."""
+    result = await db.execute(
+        select(ListItem)
+        .join(ListItemSource, ListItemSource.item_id == ListItem.id)
+        .join(ShoppingList, ListItem.list_id == ShoppingList.id)
+        .where(ShoppingList.household_id == household_id, ListItemSource.client_key == str(client_id))
+        .order_by(case((ShoppingList.status == "active", 0), else_=1), ShoppingList.created_at.desc())
+    )
+    return result.scalars().first()
+
+
 async def add_adhoc_item(
     db: AsyncSession, household_id: uuid.UUID, shopping_list: ShoppingList, payload: AdhocItemIn
 ) -> tuple[ListItem, bool]:
     """Add an ad-hoc item (milk, bin bags). Returns (item, created_new_source).
 
     Idempotent when the client supplies an id: replaying the same request
-    finds the recorded client key and changes nothing.
+    finds the recorded client key and changes nothing, even once the list it
+    was added to has been archived.
     """
     if payload.id is not None:
-        replay = await db.execute(
-            select(ListItemSource)
-            .join(ListItem, ListItemSource.item_id == ListItem.id)
-            .where(ListItem.list_id == shopping_list.id, ListItemSource.client_key == str(payload.id))
-        )
-        existing_source = replay.scalars().first()
-        if existing_source is not None:
-            item = await db.get(ListItem, existing_source.item_id)
-            assert item is not None
-            return item, False
+        replayed = await find_replayed_add(db, household_id, payload.id)
+        if replayed is not None:
+            return replayed, False
 
     # Never limited, in any tier. `/shopping-list*` is exempt from every billing
     # block exactly as it is exempt from the client gate (planning/08-freemium.md

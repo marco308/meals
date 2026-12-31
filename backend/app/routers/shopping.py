@@ -57,7 +57,8 @@ async def add_item(payload: AdhocItemIn, user: CurrentUser, db: DbSession, respo
     un-ticked, no longer 'already have it', and a staple is marked
     staple_needed. Supply a client-generated id to make
     the call idempotent (safe retries, offline sync); a replayed id returns
-    200 with the existing line."""
+    200 with the existing line, which is on an archived list if the shop was
+    finished in between."""
     active = await get_active_list(db, user.household_id)
     item, created = await add_adhoc_item(db, user.household_id, active, payload)
     await db.commit()
