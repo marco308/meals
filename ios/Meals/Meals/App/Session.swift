@@ -166,7 +166,10 @@ final class Session {
     }
 
     var api: APIClient {
-        APIClient(baseURL: Self.baseURL(serverURL), token: token, session: urlSession)
+        APIClient(
+            baseURL: Self.baseURL(serverURL), token: token, session: urlSession,
+            isCurrentToken: { [weak self] used in self.map { $0.token == used } ?? true }
+        )
     }
 
     func logIn(email: String, password: String) async throws {

@@ -85,6 +85,12 @@ struct APIClient: Sendable {
     var baseURL: URL?
     var token: String?
     var session: URLSession = .shared
+    /// Whether a token is still the one the app is signed in with. A 401 to a
+    /// request sent with one that no longer is (the password was changed, or
+    /// somebody else signed in, while it was in flight) says nothing about the
+    /// session there is now, so it is a `CancellationError` rather than
+    /// something that could sign it out (#348).
+    var isCurrentToken: (@MainActor @Sendable (String) -> Bool)?
 
     static func decoder() -> JSONDecoder {
         let decoder = JSONDecoder()
@@ -149,6 +155,7 @@ struct APIClient: Sendable {
             let detail = Self.errorDetail(from: data) ?? Self.unexplainedDetail(status: status)
             switch status {
             case 401:
+                if let token, let isCurrentToken, await !isCurrentToken(token) { throw CancellationError() }
                 throw APIError.unauthorized(detail: detail)
             case 426:
                 NotificationCenter.default.post(

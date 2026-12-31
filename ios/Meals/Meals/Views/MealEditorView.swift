@@ -94,13 +94,13 @@ struct MealEditorView: View {
     /// recipes' titles when the field is left empty (#3 — a recipe-only meal
     /// shouldn't force re-typing a name the recipe already has).
     private var resolvedName: String {
-        Self.resolvedName(typed: name, selectedRecipes: selectedRecipes, library: recipeStore.recipes)
+        Self.resolvedName(typed: name, selectedRecipes: selectedRecipes, library: recipeStore.library)
     }
 
     /// The recipe-derived fallback name, surfaced as the name field's
     /// placeholder so the default is visible before saving.
     private var namePlaceholder: String {
-        let fallback = Self.resolvedName(typed: "", selectedRecipes: selectedRecipes, library: recipeStore.recipes)
+        let fallback = Self.resolvedName(typed: "", selectedRecipes: selectedRecipes, library: recipeStore.library)
         return fallback.isEmpty ? "Meal name (e.g. Cottage pie with peas)" : fallback
     }
 
@@ -136,16 +136,16 @@ struct MealEditorView: View {
             }
 
             Section {
-                if recipeStore.recipes.isEmpty {
+                if recipeStore.library.isEmpty {
                     Text(
-                        recipeStore.isOffline
+                        recipeStore.isLibraryOffline
                             ? "Can't reach the server, and no saved copy of the library yet."
                             : "No recipes in the library yet — a meal can be just a name and sides."
                     )
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 }
-                ForEach(recipeStore.recipes) { recipe in
+                ForEach(recipeStore.library) { recipe in
                     VStack(alignment: .leading, spacing: 4) {
                         Button {
                             if selectedRecipes.contains(recipe.id) {
@@ -291,7 +291,7 @@ struct MealEditorView: View {
             }
         }
         .task {
-            await recipeStore.refresh()
+            await recipeStore.loadLibrary()
             guard !loaded else { return }  // don't stomp edits if the task re-runs
             loaded = true
             if let meal = mode.meal {
