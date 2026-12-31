@@ -109,8 +109,8 @@ struct MealDetailView: View {
                         }
                     }
                     if let lines = recipeDetails[recipe.id]?.ingredients {
-                        ForEach(lines) { line in
-                            IngredientLineRow(line: line) { reloadKey += 1 }
+                        ForEach(lines.rows) { row in
+                            IngredientLineRow(line: row.line) { reloadKey += 1 }
                         }
                     } else {
                         ProgressView().frame(maxWidth: .infinity)
@@ -122,8 +122,8 @@ struct MealDetailView: View {
 
             if !meal.looseIngredients.isEmpty {
                 Section("On the side") {
-                    ForEach(meal.looseIngredients) { line in
-                        IngredientLineRow(line: line) { reloadKey += 1 }
+                    ForEach(meal.looseIngredients.rows) { row in
+                        IngredientLineRow(line: row.line) { reloadKey += 1 }
                     }
                 }
             }
