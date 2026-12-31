@@ -3,14 +3,15 @@
 // is optimistic — the strike-through should never wait for a round trip.
 
 import { api, invalidateAisles } from "../api.js";
-import { chooseDialog, emptyState, fmtDate, html, render, skeleton, toast } from "../dom.js";
+import { action, chooseDialog, emptyState, fmtDate, html, onSubmit, page, render, skeleton, toast, uuid } from "../dom.js";
+import { parseQuick } from "../units.js";
 
 let staplesMode = false;
 let showExcluded = false;
 let hideTicked = false;
 const hideLabel = () => (hideTicked ? "👀 Show ticked" : "🙈 Hide ticked");
 
-export async function renderShopping(root) {
+export const renderShopping = page(async (root) => {
   render(root, skeleton());
   const [list, markets] = await Promise.all([
     api("/shopping-list", {
@@ -82,7 +83,7 @@ export async function renderShopping(root) {
 
   bind(root, list, markets);
   syncHidden(root);
-}
+});
 
 function groupByAisle(items) {
   const groups = [];
@@ -111,9 +112,12 @@ function aisleGroups(list) {
 
 function itemRow(item, inExcludedPile) {
   const adhocOnly = item.sources.every((s) => s.ad_hoc);
+  // One food can be on two lines, a tin and a weight, so the amount is part of
+  // what tells the buttons apart for somebody listening to them.
+  const what = [item.name, item.display].filter(Boolean).join(", ");
   return html`
     <div class="shop-item ${item.checked ? "done" : ""}" data-item="${item.id}">
-      <button class="tick" data-tick="${item.id}" aria-pressed="${item.checked}" aria-label="Got it"></button>
+      <button class="tick" data-tick="${item.id}" aria-pressed="${item.checked}" aria-label="Got ${what}"></button>
       <span class="qty">${item.display}</span>
       <div class="i-main">
         <span class="i-name">${item.name}</span>
@@ -123,10 +127,10 @@ function itemRow(item, inExcludedPile) {
       </div>
       <div class="i-actions">
         ${inExcludedPile
-          ? html`<button class="icon-btn" data-need="${item.id}">need it after all</button>`
-          : html`<button class="icon-btn" data-have="${item.id}" title="Skip this shop without forgetting why it was needed">have it</button>`}
-        ${!item.is_staple && html`<button class="icon-btn" data-make-staple="${item.ingredient_id}" data-name="${item.name}" title="Keep it at home: it waits in the staples check until you're low">staple</button>`}
-        ${adhocOnly && html`<button class="icon-btn warm" data-del="${item.id}">delete</button>`}
+          ? html`<button class="icon-btn" data-need="${item.id}" aria-label="need it after all: ${what}">need it after all</button>`
+          : html`<button class="icon-btn" data-have="${item.id}" aria-label="have it: ${what}" title="Skip this shop without forgetting why it was needed">have it</button>`}
+        ${!item.is_staple && html`<button class="icon-btn" data-make-staple="${item.ingredient_id}" data-name="${item.name}" aria-label="staple: ${item.name}" title="Keep it at home: it waits in the staples check until you're low">staple</button>`}
+        ${adhocOnly && html`<button class="icon-btn warm" data-del="${item.id}" aria-label="delete ${what}">delete</button>`}
       </div>
     </div>
   `;
@@ -188,37 +192,29 @@ function bind(root, list, markets) {
     renderShopping(root);
   };
 
-  root.querySelector("[data-new-list]").onclick = async () => {
+  const newList = root.querySelector("[data-new-list]");
+  newList.onclick = async () => {
     // Counted from the page, not from `list`: ticks land here first.
     const rows = root.querySelectorAll(".aisle-columns .shop-item").length;
     const ticked = root.querySelectorAll(".aisle-columns .shop-item.done").length;
     const path = await chooseDialog(newListQuestion(ticked, rows - ticked));
     if (!path) return;
-    try {
+    await action(newList, async () => {
       const { kept_items: kept } = await api(path, { method: "POST" });
       toast(kept > 0 ? `New list started with ${kept} still to get.` : "Blank list started.", "ok");
       renderShopping(root);
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    }
+    });
   };
 
   const addForm = root.querySelector("[data-add]");
-  addForm.onsubmit = async (event) => {
-    event.preventDefault();
-    const text = addForm.q.value.trim();
+  onSubmit(addForm, async (data) => {
+    const text = data.get("q").trim();
     if (!text) return;
-    try {
-      await api("/shopping-list/items", {
-        method: "POST",
-        body: { ...parseQuick(text), id: crypto.randomUUID() },
-      });
-      addForm.q.value = "";
-      renderShopping(root);
-    } catch (error) {
-      toast(error.detail || error.message, "error"); // e.g. the metric-units guidance
-    }
-  };
+    // A refusal is shown as it is, e.g. the metric-units guidance.
+    await api("/shopping-list/items", { method: "POST", body: { ...parseQuick(text), id: uuid() } });
+    addForm.q.value = "";
+    renderShopping(root);
+  });
 
   // Optimistic tick: strike immediately, roll back if the server disagrees.
   for (const tick of root.querySelectorAll("[data-tick]")) {
@@ -239,37 +235,30 @@ function bind(root, list, markets) {
     };
   }
   for (const button of root.querySelectorAll("[data-have]")) {
-    button.onclick = async () => {
+    button.onclick = () => action(button, async () => {
       await api(`/shopping-list/items/${button.dataset.have}`, { method: "PATCH", body: { excluded: true } });
       renderShopping(root);
-    };
+    });
   }
   for (const button of root.querySelectorAll("[data-need]")) {
-    button.onclick = async () => {
+    button.onclick = () => action(button, async () => {
       await api(`/shopping-list/items/${button.dataset.need}`, { method: "PATCH", body: { excluded: false } });
       renderShopping(root);
-    };
+    });
   }
   for (const button of root.querySelectorAll("[data-make-staple]")) {
-    button.onclick = async () => {
-      try {
-        await setStaple(button.dataset.makeStaple, true);
-        toast(`${button.dataset.name} is a staple now: it waits in the staples check until you're low.`, "ok");
-        renderShopping(root);
-      } catch (error) {
-        toast(error.detail || error.message, "error");
-      }
-    };
+    button.onclick = () => action(button, async () => {
+      await setStaple(button.dataset.makeStaple, true);
+      toast(`${button.dataset.name} is a staple now: it waits in the staples check until you're low.`, "ok");
+      renderShopping(root);
+    });
   }
   for (const button of root.querySelectorAll("[data-del]")) {
-    button.onclick = async () => {
-      try {
-        await api(`/shopping-list/items/${button.dataset.del}`, { method: "DELETE" });
-        renderShopping(root);
-      } catch (error) {
-        toast(error.detail || error.message, "error"); // the 409 names the meals that need it
-      }
-    };
+    // The 409 names the meals that need it.
+    button.onclick = () => action(button, async () => {
+      await api(`/shopping-list/items/${button.dataset.del}`, { method: "DELETE" });
+      renderShopping(root);
+    });
   }
 }
 
@@ -333,46 +322,33 @@ function renderStaplesCheck(root, list) {
   // one is two calls: flag the ingredient, then give it a (hidden) line,
   // unless the list already carries it.
   const addForm = root.querySelector("[data-add-staple]");
-  addForm.onsubmit = async (event) => {
-    event.preventDefault();
-    const name = addForm.q.value.trim();
+  onSubmit(addForm, async (data) => {
+    const name = data.get("q").trim();
     if (!name) return;
-    try {
-      const ingredient = await api("/ingredients", { method: "POST", body: { name, is_staple: true } });
-      if (!list.items.some((i) => i.ingredient_id === ingredient.id)) {
-        await api("/shopping-list/items", { method: "POST", body: { name, id: crypto.randomUUID() } });
-      }
-      addForm.q.value = "";
-      toast(`${ingredient.name} is a staple.`, "ok");
-      renderShopping(root);
-    } catch (error) {
-      toast(error.detail || error.message, "error");
+    const ingredient = await api("/ingredients", { method: "POST", body: { name, is_staple: true } });
+    if (!list.items.some((i) => i.ingredient_id === ingredient.id)) {
+      await api("/shopping-list/items", { method: "POST", body: { name, id: uuid() } });
     }
-  };
+    addForm.q.value = "";
+    toast(`${ingredient.name} is a staple.`, "ok");
+    renderShopping(root);
+  });
   for (const button of root.querySelectorAll("[data-unstaple]")) {
-    button.onclick = async () => {
-      try {
-        await setStaple(button.dataset.unstaple, false);
-        toast(`${button.dataset.name} is back on the list as an ordinary item.`, "ok");
-        renderShopping(root);
-      } catch (error) {
-        toast(error.detail || error.message, "error");
-      }
-    };
+    button.onclick = () => action(button, async () => {
+      await setStaple(button.dataset.unstaple, false);
+      toast(`${button.dataset.name} is back on the list as an ordinary item.`, "ok");
+      renderShopping(root);
+    });
   }
   for (const button of root.querySelectorAll("[data-low]")) {
-    button.onclick = async () => {
+    button.onclick = () => action(button, async () => {
       const needed = button.dataset.needed === "true";
-      try {
-        for (const id of button.dataset.low.split(",")) {
-          await api(`/shopping-list/items/${id}`, { method: "PATCH", body: { staple_needed: !needed } });
-        }
-        if (!needed) toast("On the list, in its aisle.", "ok");
-        renderShopping(root);
-      } catch (error) {
-        toast(error.detail || error.message, "error");
+      for (const id of button.dataset.low.split(",")) {
+        await api(`/shopping-list/items/${id}`, { method: "PATCH", body: { staple_needed: !needed } });
       }
-    };
+      if (!needed) toast("On the list, in its aisle.", "ok");
+      renderShopping(root);
+    });
   }
 }
 
@@ -475,23 +451,7 @@ function newListQuestion(ticked, left) {
   };
 }
 
-// "2 l milk" / "500g flour" / "2 tins of chopped tomatoes" / plain "milk".
-// The server enforces the unit convention (metric or a natural count) and its
-// 422 explains the conversion, so this parser can stay naive.
-function parseQuick(text) {
-  const match = text.match(/^(\d+(?:[.,]\d+)?)\s*([a-zA-Z]+)?\s+(.+)$/);
-  if (!match) return { name: text };
-  let name = match[3].trim();
-  if (name.toLowerCase().startsWith("of ")) name = name.slice(3);
-  return {
-    name,
-    quantity: parseFloat(match[1].replace(",", ".")),
-    unit: match[2] || null,
-    raw: text,
-  };
-}
-
-export async function renderShoppingArchive(root) {
+export const renderShoppingArchive = page(async (root) => {
   render(root, skeleton());
   const lists = await api("/shopping-list/archived");
   render(root, html`
@@ -525,4 +485,4 @@ export async function renderShoppingArchive(root) {
           `}
     </div>
   `);
-}
+});

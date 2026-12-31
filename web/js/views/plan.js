@@ -5,9 +5,9 @@
 
 import { api } from "../api.js";
 import { compareSlotLists, mealMakeup, mealThumb } from "./meals.js";
-import { confirmDialog, emptyState, fmtRel, html, openDialog, parseUtc, render, skeleton, toast } from "../dom.js";
+import { action, confirmDialog, emptyState, fmtRel, html, openDialog, page, parseUtc, render, searchPicker, skeleton, toast } from "../dom.js";
 
-export async function renderPlan(root, planId = null) {
+export const renderPlan = page(async (root, planId = null) => {
   render(root, skeleton());
 
   let plan = null;
@@ -62,7 +62,9 @@ export async function renderPlan(root, planId = null) {
       <div class="menu-card">
         <div class="menu-title-row">
           <div>
-            <div class="menu-title" data-label ${isActive ? 'title="Click to rename"' : ""}>${plan.label}</div>
+            ${isActive
+              ? html`<button type="button" class="menu-title" data-label title="Click to rename">${plan.label}</button>`
+              : html`<div class="menu-title">${plan.label}</div>`}
             <p class="menu-sub">${plan.meals.length} ${plan.meals.length === 1 ? "option" : "options"} · no days attached</p>
           </div>
         </div>
@@ -88,7 +90,8 @@ export async function renderPlan(root, planId = null) {
 
   root.querySelector("[data-add]").onclick = () => addMealDialog(plan, reload);
   root.querySelector("[data-new-plan]").onclick = () => newPlanDialog(root, plan, reload);
-  root.querySelector("[data-archive]").onclick = async () => {
+  const archive = root.querySelector("[data-archive]");
+  archive.onclick = () => action(archive, async () => {
     const ok = await confirmDialog({
       title: "Wrap up this plan?",
       body: "It moves to your previous plans, with its meals and their cooked history. Its meals come off the shopping list; anything added by hand stays.",
@@ -98,39 +101,35 @@ export async function renderPlan(root, planId = null) {
     await api(`/plans/${plan.id}/archive`, { method: "POST" });
     toast(`“${plan.label}” wrapped up.`, "ok");
     reload();
-  };
+  });
 
   const label = root.querySelector("[data-label]");
   label.onclick = () => renameInline(label, plan, reload);
 
   for (const button of root.querySelectorAll("[data-cooked]")) {
-    button.onclick = async () => {
+    button.onclick = () => action(button, async () => {
       await api(`/plans/${plan.id}/meals/${button.dataset.cooked}/cooked`, { method: "POST" });
       toast("Marked cooked — it goes on the record.", "ok");
       reload();
-    };
+    });
   }
   // Un-cook (#51): the counts come back down server-side, so re-rendering the
   // plan is the whole update.
   for (const button of root.querySelectorAll("[data-uncooked]")) {
-    button.onclick = async () => {
-      try {
-        await api(`/plans/${plan.id}/meals/${button.dataset.uncooked}/cooked`, { method: "DELETE" });
-        toast("Off the record again.", "ok");
-        reload();
-      } catch (error) {
-        toast(error.detail || error.message, "error");
-      }
-    };
+    button.onclick = () => action(button, async () => {
+      await api(`/plans/${plan.id}/meals/${button.dataset.uncooked}/cooked`, { method: "DELETE" });
+      toast("Off the record again.", "ok");
+      reload();
+    });
   }
   for (const button of root.querySelectorAll("[data-remove]")) {
-    button.onclick = async () => {
+    button.onclick = () => action(button, async () => {
       await api(`/plans/${plan.id}/meals/${button.dataset.remove}`, { method: "DELETE" });
       toast("Removed — its share left the shopping list.", "ok");
       reload();
-    };
+    });
   }
-}
+});
 
 // The plan in sections, one per combination of slots ("Breakfast", "Lunch or
 // dinner"), in meal-of-the-day order, the same sections the iPhone app shows.
@@ -223,25 +222,34 @@ function previousPlans(archived, currentId) {
   `;
 }
 
-async function renameInline(label, plan, reload) {
+function renameInline(label, plan, reload) {
   const input = document.createElement("input");
   input.type = "text";
   input.value = plan.label;
+  input.setAttribute("aria-label", "Plan name");
   label.replaceWith(input);
   input.focus();
   input.select();
   let closed = false;
-  const done = async (save) => {
+  const done = async (save, fromKeyboard = false) => {
     if (closed) return; // Enter triggers blur too — settle once
     closed = true;
-    if (save && input.value.trim() && input.value.trim() !== plan.label) {
-      await api(`/plans/${plan.id}`, { method: "PATCH", body: { label: input.value.trim() } });
+    const typed = input.value.trim();
+    if (save && typed && typed !== plan.label) {
+      try {
+        await api(`/plans/${plan.id}`, { method: "PATCH", body: { label: typed } });
+        reload();
+        return;
+      } catch (error) {
+        toast(error.detail || error.message, "error");
+      }
     }
-    reload();
+    input.replaceWith(label); // nothing changed, so the old name goes back
+    if (fromKeyboard) label.focus();
   };
   input.onkeydown = (e) => {
-    if (e.key === "Enter") done(true);
-    if (e.key === "Escape") done(false);
+    if (e.key === "Enter") done(true, true);
+    if (e.key === "Escape") done(false, true);
   };
   input.onblur = () => done(true);
 }
@@ -316,8 +324,7 @@ async function addMealDialog(plan, reload) {
 
   const results = dialog.querySelector("[data-results]");
   const query = dialog.querySelector("[data-q]");
-  const search = async () => {
-    const meals = await api("/meals", { query: { search: query.value.trim() || undefined } });
+  const draw = (meals) => {
     render(results, html`
       ${meals.length === 0 && html`<li><span class="p-sub">Nothing matches — make a new meal?</span></li>`}
       ${meals.map(
@@ -339,25 +346,15 @@ async function addMealDialog(plan, reload) {
       )}
     `);
     for (const button of results.querySelectorAll("[data-pick]")) {
-      button.onclick = async () => {
-        button.disabled = true;
-        try {
-          await api(`/plans/${plan.id}/meals`, { method: "POST", body: { meal_id: button.dataset.pick } });
-          dialog.close();
-          toast("Added — its ingredients just joined the shopping list.", "ok");
-          reload();
-        } catch (error) {
-          button.disabled = false;
-          toast(error.detail || error.message, "error");
-        }
-      };
+      button.onclick = () => action(button, async () => {
+        await api(`/plans/${plan.id}/meals`, { method: "POST", body: { meal_id: button.dataset.pick } });
+        dialog.close();
+        toast("Added — its ingredients just joined the shopping list.", "ok");
+        reload();
+      });
     }
   };
-  let timer;
-  query.oninput = () => {
-    clearTimeout(timer);
-    timer = setTimeout(search, 220);
-  };
-  await search();
+  const find = (search) => api("/meals", { query: { search } });
+  await searchPicker({ input: query, results, find, draw })();
   query.focus();
 }

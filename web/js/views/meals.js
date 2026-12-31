@@ -2,7 +2,7 @@
 // optional scale) plus loose ingredients — "cottage pie with peas & carrots".
 
 import { api } from "../api.js";
-import { confirmDialog, debounce, emptyState, fmtRel, foodEmoji, html, render, skeleton, toast } from "../dom.js";
+import { action, confirmDialog, debounce, emptyState, fmtRel, foodEmoji, html, loadError, onSubmit, page, render, searchPicker, skeleton, toast } from "../dom.js";
 import { linesEditor } from "./lines.js";
 
 let query = { search: "", slot: "" };
@@ -46,10 +46,15 @@ function scaleText(scale) {
   return `×${Number(scale.toFixed(2))}`;
 }
 
+// Whether the portions were changed in the form. The number shown is the scale
+// rounded to whole portions (×1.3 of a recipe for 4 reads as 5), so sending it
+// back untouched would change the scale: a rename has to leave it alone (#342).
+const rescaled = (entry) => entry.servings && entry.wanted !== entry.shown;
+
 // The multiplier behind a portion count, shown next to it because the
 // shopping list works in multiples and "×1.5" is how batch cooking is said.
 function timesLabel(entry) {
-  const scale = (entry.wanted ?? entry.servings) / entry.servings;
+  const scale = rescaled(entry) ? entry.wanted / entry.servings : entry.scale;
   return scale === 1 ? "" : scaleText(scale);
 }
 
@@ -83,7 +88,7 @@ export function mealMakeup(meal) {
   return [...meal.recipes.map((r) => r.title), ...frozen].join(" + ") || "loose ingredients";
 }
 
-export async function renderMeals(root) {
+export const renderMeals = page(async (root) => {
   render(root, html`
     <div class="page">
       <div class="page-head">
@@ -155,7 +160,7 @@ export async function renderMeals(root) {
             </div>
           `);
     } catch (error) {
-      if (ticket === seq) toast(error.detail || error.message, "error");
+      if (ticket === seq) loadError(results, error, refresh);
     }
   };
 
@@ -166,9 +171,9 @@ export async function renderMeals(root) {
   });
 
   await refresh();
-}
+});
 
-export async function renderMealDetail(root, mealId) {
+export const renderMealDetail = page(async (root, mealId) => {
   render(root, skeleton());
   const meal = await api(`/meals/${mealId}`);
 
@@ -250,7 +255,8 @@ export async function renderMealDetail(root, mealId) {
     </div>
   `);
 
-  root.querySelector("[data-to-plan]").onclick = async () => {
+  const toPlan = root.querySelector("[data-to-plan]");
+  toPlan.onclick = () => action(toPlan, async () => {
     let plan;
     try {
       plan = await api("/plans/current");
@@ -262,12 +268,13 @@ export async function renderMealDetail(root, mealId) {
       await api(`/plans/${plan.id}/meals`, { method: "POST", body: { meal_id: meal.id } });
       toast("On the plan — ingredients joined the shopping list.", "ok");
     } catch (error) {
-      if (error.status === 409) toast("Already on the plan.", "ok");
-      else toast(error.detail || error.message, "error");
+      if (error.status !== 409) throw error;
+      toast("Already on the plan.", "ok");
     }
-  };
+  });
 
-  root.querySelector("[data-del]").onclick = async () => {
+  const del = root.querySelector("[data-del]");
+  del.onclick = () => action(del, async () => {
     const ok = await confirmDialog({
       title: `Delete “${meal.name}”?`,
       body: "It comes off any plan it is on, and its share leaves the shopping list. Recipes stay in the library; cooked history stays on the record.",
@@ -277,11 +284,11 @@ export async function renderMealDetail(root, mealId) {
     if (!ok) return;
     await api(`/meals/${meal.id}`, { method: "DELETE" });
     toast("Meal deleted.", "ok");
-    window.location.hash = "#/meals";
-  };
-}
+    if (root.isConnected) window.location.hash = "#/meals";
+  });
+});
 
-export async function renderMealEditor(root, mealId) {
+export const renderMealEditor = page(async (root, mealId) => {
   render(root, skeleton());
   const [meal, stock] = await Promise.all([mealId ? api(`/meals/${mealId}`) : null, api("/freezer")]);
   // Freezer batches by id, portions this meal takes from each (0 = none). A
@@ -295,7 +302,7 @@ export async function renderMealEditor(root, mealId) {
     .filter((line) => !line.freezer_item_id)
     .map(({ label, portions }) => ({ label, portions }));
   // `servings` is the recipe's own figure and never changes; `wanted` is how
-  // many this meal is for. When the recipe says how many it serves we ask in
+  // many this meal is for, and `shown` what that was when it was drawn. When the recipe says how many it serves we ask in
   // portions and let the server do the division (issue #53) — a multiplier is
   // only the right question when there's nothing to divide by.
   let picked = meal
@@ -304,7 +311,8 @@ export async function renderMealEditor(root, mealId) {
         title: r.title,
         servings: r.servings ?? null,
         scale: r.scale ?? 1,
-        wanted: r.scaled_servings ?? null,
+        wanted: r.scaled_servings ?? r.servings ?? null,
+        shown: r.scaled_servings ?? r.servings ?? null,
       }))
     : [];
 
@@ -378,7 +386,7 @@ export async function renderMealEditor(root, mealId) {
               <div class="p-main"><div class="p-title">${entry.title}</div></div>
               ${entry.servings
                 ? html`<label class="check-line" title="How many this meal is for — the recipe serves ${entry.servings}">serves
-                    <input type="number" step="1" min="1" max="100" value="${entry.wanted ?? entry.servings}" data-wanted="${index}" class="scale-input">
+                    <input type="number" step="1" min="1" max="${Math.max(100, entry.shown)}" value="${entry.wanted}" data-wanted="${index}" class="scale-input">
                     <span class="sub" data-times="${index}">${timesLabel(entry)}</span></label>`
                 : html`<label class="check-line" title="Scale — ×2 for batch cooking">×
                     <input type="number" step="0.5" min="0.5" value="${entry.scale}" data-scale="${index}" class="scale-input"></label>`}
@@ -397,7 +405,7 @@ export async function renderMealEditor(root, mealId) {
       input.oninput = () => {
         const index = Number(input.dataset.wanted);
         const entry = picked[index];
-        entry.wanted = Number(input.value) || entry.servings;
+        entry.wanted = Number(input.value) || entry.shown;
         // Keep the multiplier visible: batch cooking is still how people talk
         // about it, and it's the number the shopping list actually uses.
         pickedBox.querySelector(`[data-times="${index}"]`).textContent = timesLabel(entry);
@@ -414,12 +422,12 @@ export async function renderMealEditor(root, mealId) {
 
   const results = root.querySelector("[data-recipe-results]");
   const recipeQuery = root.querySelector("[data-recipe-q]");
-  const searchRecipes = async () => {
-    if (!recipeQuery.value.trim()) {
+  const find = (search) => (search ? api("/recipes", { query: { search } }) : null);
+  const draw = (recipes) => {
+    if (!recipes) {
       render(results, "");
       return;
     }
-    const recipes = await api("/recipes", { query: { search: recipeQuery.value.trim() } });
     render(results, html`
       ${recipes.length === 0 && html`<li><span class="p-sub">Nothing in the library matches.</span></li>`}
       ${recipes.slice(0, 6).map((recipe) => {
@@ -442,30 +450,32 @@ export async function renderMealEditor(root, mealId) {
           servings,
           scale: 1,
           wanted: servings,
+          shown: servings,
         });
         recipeQuery.value = "";
-        render(results, "");
+        searchRecipes(); // nothing typed: clears the results
         drawPicked();
       };
     }
   };
-  let timer;
-  recipeQuery.oninput = () => {
-    clearTimeout(timer);
-    timer = setTimeout(searchRecipes, 250);
-  };
+  const searchRecipes = searchPicker({ input: recipeQuery, results, find, draw });
 
   const lines = linesEditor(root.querySelector("[data-lines]"), meal?.loose_ingredients ?? []);
 
-  root.querySelector("[data-f]").onsubmit = async (event) => {
-    event.preventDefault();
-    const form = new FormData(event.target);
+  const editor = root.querySelector("[data-f]");
+  // Enter in a portions box means "that's the number", not "save the meal".
+  editor.onkeydown = (event) => {
+    if (event.key === "Enter" && event.target.matches(".scale-input")) event.preventDefault();
+  };
+  onSubmit(editor, async (form) => {
     const body = {
       name: form.get("name").trim(),
       slots: form.getAll("slots"),
       // One key or the other per recipe — the API refuses both together.
-      recipes: picked.map(({ recipe_id, servings, scale, wanted }) =>
-        servings ? { recipe_id, servings: wanted ?? servings } : { recipe_id, scale },
+      recipes: picked.map((entry) =>
+        rescaled(entry)
+          ? { recipe_id: entry.recipe_id, servings: entry.wanted }
+          : { recipe_id: entry.recipe_id, scale: entry.scale },
       ),
       loose_ingredients: lines.read(),
     };
@@ -478,14 +488,10 @@ export async function renderMealEditor(root, mealId) {
     if (!meal || picks.some((pick) => pick.portions !== frozen.get(pick.freezer_item_id))) {
       body.from_freezer = [...picks.filter((pick) => pick.portions > 0), ...eatenUp];
     }
-    try {
-      const saved = meal
-        ? await api(`/meals/${meal.id}`, { method: "PATCH", body })
-        : await api("/meals", { method: "POST", body });
-      toast(meal ? "Saved — any plan using it resyncs the list." : "Meal created.", "ok");
-      window.location.hash = `#/meals/${saved.id}`;
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    }
-  };
-}
+    const saved = meal
+      ? await api(`/meals/${meal.id}`, { method: "PATCH", body })
+      : await api("/meals", { method: "POST", body });
+    toast(meal ? "Saved — any plan using it resyncs the list." : "Meal created.", "ok");
+    if (root.isConnected) window.location.hash = `#/meals/${saved.id}`;
+  });
+});

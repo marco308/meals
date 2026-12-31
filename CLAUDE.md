@@ -594,7 +594,16 @@ it boring to operate:
   interpolated is escaped unless it is itself a template). Never build DOM
   strings outside it.
 - Dialog code must not depend on the `close` *event* — some embedded browsers
-  never deliver it; `openDialog` patches `close()` to also remove the element.
+  never deliver it; `openDialog` patches `close()` to also remove the element
+  and to run `onClose`, which is where a promise waiting on a dialog settles.
+- **Failure and lateness are handled in `js/dom.js`, once.** A page renderer is
+  wrapped in `page()`, which gives every load an element of its own (so a late
+  answer can't draw over the page you moved to; `root.isConnected` asks whether
+  you are still there) and shows a retry when a load fails. A button or form
+  that calls the API goes through `action()` or `onSubmit()`, which hold it
+  down and show the error. A search box over a list is a `searchPicker()`.
+- `js/units.js` is the list of unit words the quick-add box knows, a copy of
+  `services/units.py` that `test_web_client.py` keeps in step.
 - **"New plan" wraps up the plan it replaces, first.** The API allows more
   than one active plan and every one of them feeds the shopping list, so a new
   plan that left the old one open would count each carried-over meal twice.

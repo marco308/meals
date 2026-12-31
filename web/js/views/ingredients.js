@@ -6,11 +6,11 @@
 // pairs it can't claim ("beef mince" vs "minced beef").
 
 import { aisles, api } from "../api.js";
-import { confirmDialog, debounce, emptyState, html, openDialog, render, skeleton, toast } from "../dom.js";
+import { action, confirmDialog, debounce, emptyState, html, loadError, openDialog, page, render, searchPicker, skeleton, toast } from "../dom.js";
 
 let query = { search: "", staplesOnly: false, tier: "", sort: "name" };
 
-export async function renderIngredients(root) {
+export const renderIngredients = page(async (root) => {
   render(root, html`
     <div class="page">
       <div class="page-head">
@@ -75,7 +75,7 @@ export async function renderIngredients(root) {
           `);
       for (const row of results.querySelectorAll("[data-ing]")) bindRow(row, refresh);
     } catch (error) {
-      if (ticket === seq) toast(error.detail || error.message, "error");
+      if (ticket === seq) loadError(results, error, refresh);
     }
   };
 
@@ -101,7 +101,7 @@ export async function renderIngredients(root) {
   root.querySelector("[data-dupes]").onclick = () => duplicatesDialog(refresh);
 
   await refresh();
-}
+});
 
 function ingredientRow(item, aisleList) {
   return html`
@@ -156,7 +156,8 @@ function bindRow(row, refresh) {
   row.querySelector("[data-mrg]").onclick = () => {
     mergeIntoDialog({ id, name: row.querySelector(".name").textContent }, refresh);
   };
-  row.querySelector("[data-del]").onclick = async () => {
+  const del = row.querySelector("[data-del]");
+  del.onclick = () => action(del, async () => {
     const name = row.querySelector(".name").textContent;
     const ok = await confirmDialog({
       title: `Delete “${name}”?`,
@@ -165,14 +166,10 @@ function bindRow(row, refresh) {
       danger: true,
     });
     if (!ok) return;
-    try {
-      await api(`/ingredients/${id}`, { method: "DELETE" });
-      toast("Deleted.", "ok");
-      refresh();
-    } catch (error) {
-      toast(error.detail || error.message, "error");
-    }
-  };
+    await api(`/ingredients/${id}`, { method: "DELETE" });
+    toast("Deleted.", "ok");
+    refresh();
+  });
 }
 
 // Rename, as sugar over create-and-merge (Q21). A name is the ingredient's
@@ -294,7 +291,13 @@ async function duplicatesDialog(refresh) {
 
   const body = dialog.querySelector("[data-body]");
   const load = async () => {
-    const dupes = await api("/ingredients/duplicates");
+    let dupes;
+    try {
+      dupes = await api("/ingredients/duplicates");
+    } catch (error) {
+      loadError(body, error, load);
+      return;
+    }
     if (dupes.groups.length === 0 && dupes.unfolded.length === 0) {
       render(body, html`<div class="empty"><span class="e-emoji">✨</span><h2>Catalogue is clean</h2>
         <p>No duplicate names found. Spotted a pair this can't see, like “beef mince” and “minced beef”? Use merge… on the ingredient's own row.</p></div>`);
@@ -356,54 +359,42 @@ async function duplicatesDialog(refresh) {
       };
       for (const radio of section.querySelectorAll("input[type=radio]")) radio.onchange = sync;
       sync();
-      button.onclick = async () => {
+      button.onclick = () => action(button, async () => {
         const keep = picked();
-        button.disabled = true;
-        try {
-          const result = await api(`/ingredients/${keep.id}/merge`, {
-            method: "POST",
-            body: { duplicate_ids: members.filter((member) => member.id !== keep.id).map((member) => member.id) },
-          });
-          toast(`Merged ${result.merged} into “${result.ingredient.name}”.`, "ok");
-          await load();
-          refresh();
-        } catch (error) {
-          button.disabled = false;
-          toast(error.detail || error.message, "error");
-        }
-      };
+        const result = await api(`/ingredients/${keep.id}/merge`, {
+          method: "POST",
+          body: { duplicate_ids: members.filter((member) => member.id !== keep.id).map((member) => member.id) },
+        });
+        toast(`Merged ${result.merged} into “${result.ingredient.name}”.`, "ok");
+        await load();
+        refresh();
+      });
     }
     for (const button of body.querySelectorAll("[data-unfold]")) {
-      button.onclick = async () => {
+      button.onclick = () => action(button, async () => {
         const entry = dupes.unfolded[Number(button.dataset.unfold)];
-        button.disabled = true;
-        try {
-          // The canonical row doesn't exist yet (that is what made this row
-          // "unfolded"), so create it carrying the old row's curation — this
-          // is a rename, not a merge of two opinions — then fold the old row
-          // into it.
-          const keeper = await api("/ingredients", {
-            method: "POST",
-            body: {
-              name: entry.canonical_name,
-              aisle: entry.ingredient.aisle,
-              is_staple: entry.ingredient.is_staple,
-              value_tier: entry.ingredient.value_tier,
-              value_note: entry.ingredient.value_note,
-            },
-          });
-          await api(`/ingredients/${keeper.id}/merge`, {
-            method: "POST",
-            body: { duplicate_ids: [entry.ingredient.id] },
-          });
-          toast(`Filed “${entry.ingredient.name}” under “${keeper.name}”.`, "ok");
-          await load();
-          refresh();
-        } catch (error) {
-          button.disabled = false;
-          toast(error.detail || error.message, "error");
-        }
-      };
+        // The canonical row doesn't exist yet (that is what made this row
+        // "unfolded"), so create it carrying the old row's curation — this
+        // is a rename, not a merge of two opinions — then fold the old row
+        // into it.
+        const keeper = await api("/ingredients", {
+          method: "POST",
+          body: {
+            name: entry.canonical_name,
+            aisle: entry.ingredient.aisle,
+            is_staple: entry.ingredient.is_staple,
+            value_tier: entry.ingredient.value_tier,
+            value_note: entry.ingredient.value_note,
+          },
+        });
+        await api(`/ingredients/${keeper.id}/merge`, {
+          method: "POST",
+          body: { duplicate_ids: [entry.ingredient.id] },
+        });
+        toast(`Filed “${entry.ingredient.name}” under “${keeper.name}”.`, "ok");
+        await load();
+        refresh();
+      });
     }
   };
   await load();
@@ -422,10 +413,9 @@ async function mergeIntoDialog(source, refresh) {
 
   const results = dialog.querySelector("[data-results]");
   const input = dialog.querySelector("[data-q]");
-  const search = async () => {
-    const items = (await api("/ingredients", { query: { search: input.value.trim() || undefined } })).filter(
-      (item) => item.id !== source.id,
-    );
+  const find = async (search) =>
+    (await api("/ingredients", { query: { search } })).filter((item) => item.id !== source.id);
+  const draw = (items) => {
     render(results, html`
       ${items.length === 0 && html`<li><span class="p-sub">No other ingredient matches.</span></li>`}
       ${items.map(
@@ -441,7 +431,7 @@ async function mergeIntoDialog(source, refresh) {
       )}
     `);
     for (const button of results.querySelectorAll("[data-pick]")) {
-      button.onclick = async () => {
+      button.onclick = () => action(button, async () => {
         const ok = await confirmDialog({
           title: `Merge “${source.name}” into “${button.dataset.name}”?`,
           body: `Everything pointing at “${source.name}” moves onto “${button.dataset.name}”, then “${source.name}” is deleted. This can't be undone.`,
@@ -449,27 +439,16 @@ async function mergeIntoDialog(source, refresh) {
           danger: true,
         });
         if (!ok) return;
-        button.disabled = true;
-        try {
-          const result = await api(`/ingredients/${button.dataset.pick}/merge`, {
-            method: "POST",
-            body: { duplicate_ids: [source.id] },
-          });
-          dialog.close();
-          toast(`Merged “${source.name}” into “${result.ingredient.name}”.`, "ok");
-          refresh();
-        } catch (error) {
-          button.disabled = false;
-          toast(error.detail || error.message, "error");
-        }
-      };
+        const result = await api(`/ingredients/${button.dataset.pick}/merge`, {
+          method: "POST",
+          body: { duplicate_ids: [source.id] },
+        });
+        dialog.close();
+        toast(`Merged “${source.name}” into “${result.ingredient.name}”.`, "ok");
+        refresh();
+      });
     }
   };
-  let timer;
-  input.oninput = () => {
-    clearTimeout(timer);
-    timer = setTimeout(search, 220);
-  };
-  await search();
+  await searchPicker({ input, results, find, draw })();
   input.focus();
 }

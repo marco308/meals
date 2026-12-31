@@ -374,6 +374,7 @@ fieldset.slot-picker legend { padding: 0; width: 100%; }
 }
 .menu-title-row { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
 .menu-title { font-family: var(--display); font-weight: 800; font-size: 1.55rem; letter-spacing: -.02em; }
+button.menu-title { background: none; border: 0; padding: 0; color: inherit; text-align: left; line-height: inherit; cursor: pointer; }
 .menu-sub { color: var(--ink-mute); font-size: .92rem; margin: .15rem 0 0; }
 
 .menu-section { margin-top: 1.5rem; }
@@ -1114,7 +1115,7 @@ dialog .sub { color: var(--ink-mute); font-size: .9rem; margin: .2rem 0 .9rem; }
 /* ── responsive ─────────────────────────────────────────────────────── */
 
 @media (max-width: 900px) {
-  .app { grid-template-columns: 1fr; }
+  .app { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } /* a short page must not stretch the bar */
   .side {
     position: static;
     height: auto;
@@ -1128,10 +1129,19 @@ dialog .sub { color: var(--ink-mute); font-size: .9rem; margin: .2rem 0 .9rem; }
   }
   .wordmark { margin-bottom: 0; font-size: 1.4rem; }
   .side nav { flex-direction: row; }
-  .nav-link { padding: .4rem .55rem; }
-  .nav-link .n-label { display: none; }
-  .side-user { display: none; }
+  .nav-link { position: relative; padding: .4rem .55rem; }
+  /* Out of sight but not gone: it is the link's name to a screen reader. */
+  .nav-link .n-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .side-user { display: none; } /* Settings has a sign out too, for here */
   .side .spacer { display: none; }
   .content { padding: 1.6rem 1.2rem 4rem; }
   .detail-cols { grid-template-columns: 1fr; }
+}
+
+/* All seven sections fit across a phone, so Settings, and the sign out in it,
+   aren't off the edge of a bar nobody knows to scroll. */
+@media (max-width: 480px) {
+  .side { padding: 1.4rem .6rem .8rem; }
+  .wordmark { padding: 0 .3rem; font-size: 1.25rem; }
+  .nav-link { padding: .4rem .3rem; }
 }

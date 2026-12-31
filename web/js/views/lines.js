@@ -99,6 +99,14 @@ export function linesEditor(container, initial = [], { reorder = false } = {}) {
               }
             }
           };
+        } else {
+          // Enter moves along the row. Left alone it submits the whole form,
+          // halfway through writing an ingredient (#341).
+          input.onkeydown = (event) => {
+            if (event.key !== "Enter") return;
+            event.preventDefault();
+            input.nextElementSibling.focus();
+          };
         }
       }
       row.querySelector("[data-drop]").onclick = () => {
@@ -150,7 +158,8 @@ export function linesEditor(container, initial = [], { reorder = false } = {}) {
         .map((line) => ({
           name: line.name.trim(),
           quantity: line.quantity,
-          unit: line.unit?.trim() || null,
+          // An amount with no unit is a count, which the API calls "item".
+          unit: line.unit?.trim() || (line.quantity !== null ? "item" : null),
           raw: line.dirty ? null : line.raw,
         }));
     },

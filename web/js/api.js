@@ -66,6 +66,16 @@ function headers(extra) {
   return out;
 }
 
+// No answer at all: the browser's own words for it ("Failed to fetch", "Load
+// failed") mean nothing to anybody, and every error here is shown to somebody.
+async function reach(url, options) {
+  try {
+    return await fetch(url, options);
+  } catch {
+    throw new ApiError(0, "Couldn't reach the server. Check your connection and try again.");
+  }
+}
+
 export async function api(path, { method = "GET", body, query } = {}) {
   const url = new URL(".." + path, window.location.href);
   for (const [key, value] of Object.entries(query || {})) {
@@ -74,7 +84,7 @@ export async function api(path, { method = "GET", body, query } = {}) {
 
   const requestHeaders = headers(body === undefined ? {} : { "Content-Type": "application/json" });
 
-  const response = await fetch(url, {
+  const response = await reach(url, {
     method,
     headers: requestHeaders,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -108,7 +118,7 @@ export async function api(path, { method = "GET", body, query } = {}) {
 // own link. The CSP needs no `blob:` source for that — a download is not a
 // fetch — and `connect-src 'self'` already covers the request itself.
 export async function download(path) {
-  const response = await fetch(new URL(".." + path, window.location.href), { headers: headers() });
+  const response = await reach(new URL(".." + path, window.location.href), { headers: headers() });
 
   if (!response.ok) {
     const data = await response.json().catch(() => null);
@@ -132,6 +142,17 @@ export async function download(path) {
   // Revoking straight away cancels the save in some browsers; the tab keeping
   // one blob alive for a minute is the cheaper mistake.
   setTimeout(() => URL.revokeObjectURL(href), 60_000);
+}
+
+// Forgetting the token here is not enough on its own: the session stayed valid
+// on the server for the rest of its 30 days, which is what a token copied off a
+// shared computer needs. The request is dispatched (with the token still in
+// its header) before the token is dropped, and not awaited — a server that is
+// down must not keep somebody signed in.
+export function signOut() {
+  api("/auth/logout", { method: "POST" }).catch(() => {});
+  session.clear();
+  window.location.hash = "#/login";
 }
 
 let aisleCache = null;

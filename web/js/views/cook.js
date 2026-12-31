@@ -8,7 +8,7 @@
 // assistant with per-step amounts. Tap a step (or press space) to hear it.
 
 import { api } from "../api.js";
-import { html, parseUtc, render, skeleton, toast, webHref } from "../dom.js";
+import { action, html, page, parseUtc, render, skeleton, toast, webHref } from "../dom.js";
 import * as speech from "../speech.js";
 
 // How long after asking the assistant this page keeps checking for its
@@ -18,12 +18,15 @@ const CHECK_EVERY_MS = 10_000;
 
 let state = null;
 
-export async function renderCookMode(root, recipeId) {
+export const renderCookMode = page(async (root, recipeId) => {
   render(root, skeleton());
   const [recipe, helper] = await Promise.all([
     api(`/recipes/${recipeId}`),
     api("/household/assistant").catch(() => null),
   ]);
+  // Left while it loaded: the listeners and the wake lock below are taken off
+  // by leaving, which has already happened (#339).
+  if (!root.isConnected) return;
   teardown();
   state = { root, recipe, helper, current: 0, autoRead: readAutoRead(), wakeLock: null, poll: null };
   draw();
@@ -33,7 +36,7 @@ export async function renderCookMode(root, recipeId) {
   window.addEventListener("hashchange", teardown, { once: true });
   speech.onVoices(() => state && drawVoicePicker());
   if (recentlyAsked(recipe)) waitForAssistant();
-}
+});
 
 function teardown() {
   if (!state) return;
@@ -236,7 +239,8 @@ function bind() {
     button.onclick = () => go(Number(button.dataset.step), { speak: true });
   }
   root.querySelector("[data-copy-prompt]")?.addEventListener("click", copyPrompt);
-  root.querySelector("[data-ask]")?.addEventListener("click", ask);
+  const askButton = root.querySelector("[data-ask]");
+  askButton?.addEventListener("click", () => action(askButton, ask));
 }
 
 function go(index, { speak = false } = {}) {
@@ -274,8 +278,13 @@ function onKey(event) {
 // propped against the kettle. A wake lock is dropped whenever the page is
 // hidden, so it is asked for again on the way back.
 async function keepAwake() {
+  const asking = state;
   try {
-    if (state && "wakeLock" in navigator) state.wakeLock = await navigator.wakeLock.request("screen");
+    if (!asking || !("wakeLock" in navigator)) return;
+    const lock = await navigator.wakeLock.request("screen");
+    // Granted after leaving: nobody else is going to let go of it.
+    if (state === asking) state.wakeLock = lock;
+    else await lock.release();
   } catch {
     // Refused (battery saver, an older browser): cook mode works without it.
   }
@@ -312,14 +321,13 @@ async function copyPrompt() {
 }
 
 async function ask() {
-  try {
-    state.recipe = await api(`/recipes/${state.recipe.id}/steps/ask`, { method: "POST" });
-    toast("Asked your assistant. This page updates when it answers.", "ok");
-    draw();
-    waitForAssistant();
-  } catch (error) {
-    toast(error.detail || error.message, "error");
-  }
+  const asking = state;
+  const recipe = await api(`/recipes/${asking.recipe.id}/steps/ask`, { method: "POST" });
+  if (state !== asking) return; // left cook mode while it was asked
+  state.recipe = recipe;
+  toast("Asked your assistant. This page updates when it answers.", "ok");
+  draw();
+  waitForAssistant();
 }
 
 function waitForAssistant() {

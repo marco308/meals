@@ -100,17 +100,16 @@ const ALLOWANCES = [
 ];
 
 let config = null; // the answer, or {} if it could not be had; null until it settles
-let asked = false; // a re-render mid-flight must not ask a second time
+let asking = null; // the question itself: a re-render mid-flight must not ask a second time
 
 function loadConfig(root) {
-  if (asked) return;
-  asked = true;
-  api("/client-config")
+  asking ||= api("/client-config")
     .then((answer) => {
       config = answer || {};
     })
     .catch(() => {
       config = {}; // a server that cannot answer this has a louder problem
+      asking = null; // worth asking again the next time this page is drawn
     })
     .finally(() => {
       paintFoot(root);
@@ -320,7 +319,10 @@ async function submit(data, root) {
 // Only where /client-config says `demo_mode`. "Try the demo" makes an ordinary
 // account through POST /auth/register (so the signup rate and every other
 // guard apply), then asks POST /demo/fill to put the demo into its empty
-// household. The address and password are made up here and shown once, so the
+// household. #/demo does the same from a link, so it is startDemo that asks
+// whether this is a demo server: anywhere else the link would leave a junk
+// household behind, and it goes to the ordinary sign-in page instead (#343).
+// The address and password are made up here and shown once, so the
 // visitor can also sign in from the iPhone app or hand an AI a token. Every
 // household on a demo server is deleted after a day, this one included.
 
@@ -349,6 +351,11 @@ function randomWord(length) {
 }
 
 export async function startDemo(button = null) {
+  await asking; // set by the sign-in page, which is always drawn first
+  if (!config?.demo_mode) {
+    window.location.hash = "#/login";
+    return;
+  }
   if (button) button.disabled = true;
   const email = `demo-${randomWord(10)}@example.com`;
   const password = randomWord(20);
@@ -364,6 +371,9 @@ export async function startDemo(button = null) {
   } catch (error) {
     if (button) button.disabled = false;
     toast(error.detail || error.message, "error");
+    // Signed in already, to a household that didn't fill: the sign-in page is
+    // no place to leave somebody who has an account.
+    if (session.token) window.location.hash = "#/plan";
   }
 }
 
@@ -379,10 +389,11 @@ function showDemoAccount(email, password, hours) {
     </dl>
     <p class="demo-hint">An API token for an AI is in Settings.</p>
     <div class="dialog-actions"><button class="btn" data-x="ok">Show me the plan</button></div>
-  `);
-  const go = () => {
-    dialog.close();
-    window.location.hash = "#/plan";
-  };
-  dialog.querySelector('[data-x="ok"]').onclick = go;
+  `, {
+    // However it is dismissed: behind it is the sign-in page.
+    onClose: () => {
+      window.location.hash = "#/plan";
+    },
+  });
+  dialog.querySelector('[data-x="ok"]').onclick = () => dialog.close();
 }
