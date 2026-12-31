@@ -1505,13 +1505,13 @@ final class QuickAddAndDisplayTests: XCTestCase {
     func testQuickAddCatchesWhatTheServerWouldRefuse() {
         let refused = [
             "milk 4 pints", "butter 2 sticks", "mince 1 lbs", "flour 2 cups",
-            "milk 0 l", "milk -1 l", "milk inf l", "milk nan ml", "rice 1 kg,",
+            "milk 0 l", "milk -1 l", "rice 1 kg,", "2 cups flour", "2cups flour", "milk 10 fl oz",
         ]
         for text in refused {
             let (name, quantity, unit) = ShoppingListView.parseQuickAdd(text)
             XCTAssertNotNil(ShoppingListStore.adhocRejection(name: name, quantity: quantity, unit: unit), text)
         }
-        for text in ["milk 2 l", "oil 3 tablespoons", "bin bags", "6 eggs", "2 tins chopped tomatoes", "frozen peas 200g"] {
+        for text in ["milk 2 l", "nan bread", "milk inf l", "2 red onions", "oil 3 tablespoons", "bin bags", "6 eggs", "2 tins chopped tomatoes", "frozen peas 200g"] {
             let (name, quantity, unit) = ShoppingListView.parseQuickAdd(text)
             XCTAssertNil(ShoppingListStore.adhocRejection(name: name, quantity: quantity, unit: unit), text)
         }

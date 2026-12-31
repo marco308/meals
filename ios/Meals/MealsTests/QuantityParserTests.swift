@@ -46,6 +46,52 @@ final class QuantityParserTests: XCTestCase {
         XCTAssertEqual(QuantityParser.parse("2 tins chopped tomatoes").name, "chopped tomatoes")
     }
 
+    private func assertParses(
+        _ text: String, _ name: String, _ quantity: Double?, _ unit: String?,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let parsed = QuantityParser.parse(text)
+        XCTAssertEqual(parsed.name, name, text, file: file, line: line)
+        XCTAssertEqual(parsed.quantity, quantity, text, file: file, line: line)
+        XCTAssertEqual(parsed.unit, unit, text, file: file, line: line)
+    }
+
+    /// "2 red onions" used to be 2 reds of "onions" (#338).
+    func testOnlyAKnownWordIsAUnit() {
+        assertParses("2 red onions", "red onions", 2, "item")
+        assertParses("6 large free range eggs", "large free range eggs", 6, "item")
+        assertParses("2 Tins chopped tomatoes", "chopped tomatoes", 2, "Tins")
+        assertParses("3 bay leaves", "bay leaves", 3, "item")
+        assertParses("curry 6 leaves", "curry", 6, "leaves")
+        assertParses("2 x avocados", "avocados", 2, "x")
+        assertParses("2 bottles olive oil", "olive oil", 2, "bottles")
+    }
+
+    /// A number in the middle or stuck to a word is as likely part of the name.
+    func testAnAmbiguousNumberStaysInTheName() {
+        for text in ["size 3 nappies", "7up", "lemonade 7up", "7up bottles", "nan bread"] {
+            assertParses(text, text, nil, nil)
+        }
+    }
+
+    /// The conversion can only be shown if the banned unit is read as one.
+    func testBannedUnitsAreStillReadAsUnits() {
+        assertParses("2 cups flour", "flour", 2, "cups")
+        assertParses("mince 8oz", "mince", 8, "oz")
+        assertParses("milk 10 fl oz", "milk", 10, "fl oz")
+        assertParses("10 fl oz milk", "milk", 10, "fl oz")
+    }
+
+    func testDecimalCommas() {
+        assertParses("1,5 kg mince", "mince", 1.5, "kg")
+        assertParses("mince 1,5 kg", "mince", 1.5, "kg")
+        assertParses("1,5kg mince", "mince", 1.5, "kg")
+        assertParses("mince 1,5kg", "mince", 1.5, "kg")
+        assertParses("0,250 kg mince", "mince", 0.25, "kg")
+        // 1.5 g or 1500 g: not ours to guess.
+        assertParses("1,500 g flour", "1,500 g flour", nil, nil)
+    }
+
     func testPlainNameIsLeftAlone() {
         let (name, quantity, unit) = QuantityParser.parse("bin bags")
         XCTAssertEqual(name, "bin bags")

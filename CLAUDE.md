@@ -244,7 +244,9 @@ instrumentation a new feature usually needs.
   density table keeps a line per dimension, by design. `units.py` is also the one list of unit words
   (`NATURAL_UNITS`, `CONTAINER_UNITS`, `UNIT_SYNONYMS`): the line parser
   (`services/ingredient_lines.py`) builds its regexes from them, so a new unit
-  is one entry there, never a second list.
+  is one entry there, never a second list. The one copy is `MealsUnits.known`
+  in the iPhone app's `Quantity.swift`, because quick add parses offline;
+  `tests/unit/test_ios_quick_add.py` fails until it has the new word too.
 - **Parse once, reuse forever** (Q3). `source_url` is unique per household and
   is the cache key: re-posting a known URL returns the stored recipe with 200,
   never a duplicate, and never clobbers a recipe with `edited=True`. Ingestion
