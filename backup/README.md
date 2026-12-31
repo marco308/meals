@@ -91,6 +91,10 @@ passphrase you can keep in a password manager, rather than a key file that gets
 lost alongside the server it was protecting. **Store it somewhere that is not
 the server.** A dump you cannot decrypt is not a backup.
 
+The offsite `weekly/` is topped up from the local one on every run, so a weekly
+upload that fails is retried the next night rather than lost, and switching
+offsite copies on for the first time sends the weekly dumps already here.
+
 Remote retention deletes named files rather than syncing the directory, because
 a sync mirrors deletions: the morning after the backup disk dies, it would
 helpfully empty the off-node copy too.
