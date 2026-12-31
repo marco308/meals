@@ -1127,21 +1127,34 @@ def checkout_refusal(household: Household) -> str | None:
     """Why this household may not start a subscription now, or None if it may.
 
     Anything still running means a second subscription would be a second
-    charge: a household in date, and one in its grace period whose subscription
-    is still open at the processor, which is retrying a declined card that
-    Manage billing can fix. One in its grace period because its subscription
-    *ended* has nothing running, and may pay again straight away rather than
-    wait out the grace period to be let back in.
+    charge: a household in date, and one out of date whose subscription is
+    still open at the processor, which may be retrying a declined card that
+    Manage billing can fix. How long it goes on retrying is the processor's
+    setting and can outlast the grace period, so the free tier's caps coming
+    back says nothing about whether it has stopped (#326). A household out of
+    date because its subscription *ended* has nothing running, and may pay
+    again straight away rather than wait out the grace period to be let back
+    in.
+
+    Past the grace period only a subscription this server is tracking counts.
+    One paid for before they were tracked has no recorded state, and a renewal
+    the processor was still trying to collect would have given it one.
     """
-    if limits.effective_tier(household) == limits.FREE:
+    free = limits.effective_tier(household) == limits.FREE
+    if free and household.billing_subscription_state is None:
         return None
     entitlement = entitlements.describe(household)
-    if entitlement.state == entitlements.GRACE:
+    if free or entitlement.state == entitlements.GRACE:
         if not entitlements.subscription_open(household):
             return None
+        way_out = (
+            "Manage billing (POST /billing/portal) is where it is renewed, its card updated or it is cancelled."
+            if can_manage(household)
+            else "Whoever runs this server can help you settle or cancel it first."
+        )
         return (
             "this household's subscription is still open at the payment processor, so a second one would "
-            "charge twice. Manage billing (POST /billing/portal) is where it is renewed or its card updated."
+            f"charge twice. {way_out}"
         )
     until = f" until {entitlement.paid_until:%-d %B %Y}" if entitlement.paid_until else ", and it does not run out"
     return (
