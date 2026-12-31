@@ -53,6 +53,7 @@ from app.services import entitlements, oauth
 from app.services.accounts import (
     MembershipChanged,
     WouldEmptyHousehold,
+    came_back,
     delete_user,
     household_has_content,
     household_members,
@@ -221,11 +222,26 @@ async def hold_membership(db: AsyncSession, user: User, *other_ids: uuid.UUID) -
         raise HTTPException(status_code=409, detail=MEMBERSHIP_CHANGED) from None
 
 
-def session_token(user: User) -> AuthToken:
+async def open_session(db: AsyncSession, user: User) -> AuthToken:
+    """Sign somebody in: the one place a session is made, staged for the
+    caller to commit. Every way in comes through here, so every one of them
+    counts as coming back to a household that was warned it would go.
+
+    Before touching any of their other tokens: deleting an account locks the
+    household and then its tokens, and so must this."""
+    await came_back(db, user.household_id)
     plain, token_hash = generate_token()
     ttl = timedelta(days=get_settings().session_token_ttl_days)
     token = AuthToken(user_id=user.id, token_hash=token_hash, kind="session", expires_at=datetime.now(UTC) + ttl)
     token.plain = plain  # transient, never persisted
+    db.add(token)
+    try:
+        await db.flush()
+    except IntegrityError:
+        # The account was deleted, by its owner or by the reaper, after its
+        # password was checked.
+        await db.rollback()
+        raise HTTPException(status_code=401, detail="that account has just been deleted") from None
     return token
 
 
@@ -327,8 +343,7 @@ async def register(
             # theirs to issue.
             household.lead_user_id = user.id
             await db.flush()
-        token = session_token(user)
-        db.add(token)
+        token = await open_session(db, user)
         await db.commit()
     except IntegrityError:
         # Somebody registered this address between the check above and here,
@@ -510,9 +525,8 @@ async def login(payload: LoginIn, request: Request, db: DbSession, _: None = Dep
     # Right password: this wasn't an attack, so don't spend the caller's budget
     # on it. Someone retrying a flaky sign-in must not lock themselves out.
     forgive_auth_attempt(request)
+    token = await open_session(db, user)
     await purge_expired_sessions(db, user.id)
-    token = session_token(user)
-    db.add(token)
     await db.commit()
     return AuthOut(token=token.plain, user=UserOut.model_validate(user))
 
@@ -598,8 +612,7 @@ async def change_password(
     user.password_hash = await hash_password(payload.new_password)
     await db.execute(delete(AuthToken).where(AuthToken.user_id == user.id, AuthToken.kind.in_(("session", "reset"))))
     await oauth.revoke_grants(db, user_id=user.id)
-    token = session_token(user)
-    db.add(token)
+    token = await open_session(db, user)
     await db.commit()
     return AuthOut(token=token.plain, user=UserOut.model_validate(user))
 
@@ -749,8 +762,7 @@ async def confirm_password_reset(
     # Drop any other reset code and every session token, then issue one.
     await db.execute(delete(AuthToken).where(AuthToken.user_id == user.id, AuthToken.kind.in_(("reset", "session"))))
     await oauth.revoke_grants(db, user_id=user.id)
-    token = session_token(user)
-    db.add(token)
+    token = await open_session(db, user)
     await db.commit()
     return AuthOut(token=token.plain, user=UserOut.model_validate(user))
 

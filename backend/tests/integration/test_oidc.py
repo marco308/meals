@@ -220,6 +220,17 @@ class TestFirstSignIn:
         assert await count(engine, User) == 1
         assert await count(engine, Household) == 1
 
+    async def test_coming_back_takes_back_the_warning_that_the_account_will_go(self, client, provider, engine):
+        """#328, for the sign-ins that have no password."""
+        await go(client, provider)
+        maker = async_sessionmaker(engine)
+        async with maker() as db:
+            await db.execute(update(Household).values(reap_warned_at=datetime.now(UTC)))
+            await db.commit()
+        assert (await go(client, provider)).status_code == 200
+        async with maker() as db:
+            assert (await db.execute(select(Household.reap_warned_at))).scalar_one() is None
+
     async def test_who_somebody_is_is_the_subject_not_the_email(self, client, provider, engine):
         """OpenID Connect promises only that `sub` is stable. The same person
         with a changed address is still the same account."""

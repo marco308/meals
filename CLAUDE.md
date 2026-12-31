@@ -158,7 +158,10 @@ instrumentation a new feature usually needs.
   `REAP_ABANDONED_AFTER_DAYS` is set, only a one-member household with nothing
   anybody made in it and no money ever involved, only after a warning email
   that actually went (marked once, never on a relay failure), and a sign-in
-  clears it. Keep the emptiness test stricter than `household_has_content`: an
+  clears it: every session is made by `routers/auth.open_session`, which calls
+  `accounts.came_back`, and so does any request with a token somebody still
+  had, because signing out deletes the token that would have shown it (#328).
+  Each deletion re-checks everything under the household's lock. Keep the emptiness test stricter than `household_has_content`: an
   empty active list is made by merely opening the app.
 - **OAuth for `/mcp` is the API's, and off by default** (Q27, #8,
   `routers/oauth.py` over `services/oauth.py`). `OAUTH_ENABLED` makes the API

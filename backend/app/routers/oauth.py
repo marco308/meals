@@ -61,6 +61,7 @@ from app.routers import oidc as oidc_router
 from app.routers.pages import _ICON, _STYLE
 from app.routers.skill import base_url
 from app.services import oauth
+from app.services.accounts import came_back
 from app.services.security import verify_password
 
 #: Where the MCP server is served on this origin. The resource every token
@@ -387,6 +388,7 @@ async def approve(request: Request, db: DbSession) -> Response:
         log_event("oauth.login_failed")
         return _consent_page(client, params, error="That email and password don't match an account here.", email=email)
     forgive_auth_attempt(request)
+    await came_back(db, user.household_id)
     code = await oauth.create_grant(db, user, client, redirect_uri, resource, params["code_challenge"])
     user_id, household_id = user.id, user.household_id
     await db.commit()
@@ -526,6 +528,7 @@ async def approve_returned(request: Request, db: DbSession) -> Response:
     user = await db.get(User, user_id)
     if user is None:
         return _error_page(_TRIP_OVER)
+    await came_back(db, user.household_id)
     code = await oauth.create_grant(db, user, client, redirect_uri, resource, params["code_challenge"])
     household_id = user.household_id
     await db.commit()

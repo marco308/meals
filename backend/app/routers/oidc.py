@@ -72,9 +72,9 @@ from app.routers.auth import (
     email_taken,
     find_invite_by_hash,
     household_to_join,
+    open_session,
     purge_expired_sessions,
     send_verification_code,
-    session_token,
 )
 from app.routers.skill import base_url
 from app.schemas.auth import (
@@ -675,11 +675,10 @@ async def complete(
     forgive_auth_attempt(request)
     token_plain = None
     if intent in ("signin", "reauth"):
+        token = await open_session(db, user)
         await purge_expired_sessions(db, user.id)
-        token = session_token(user)
         if intent == "reauth":
             token.confirmed_at = datetime.now(UTC)
-        db.add(token)
         token_plain = token.plain
     await db.commit()
     return OidcCompleteOut(intent=intent, token=token_plain, user=UserOut.model_validate(user), detail=notice)

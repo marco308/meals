@@ -34,6 +34,7 @@ from app.models import (
     User,
     UserIdentity,
 )
+from app.observability import log_event
 
 
 async def household_user_count(db: AsyncSession, household_id: uuid.UUID) -> int:
@@ -111,6 +112,25 @@ async def withdraw_invites(db: AsyncSession, household_id: uuid.UUID, issued_by:
             HouseholdInvite.accepted_at.is_(None),
         )
     )
+
+
+async def came_back(db: AsyncSession, household_id: uuid.UUID) -> None:
+    """Take back the warning that this household will be deleted for never
+    having been used (`services/reaping.py`), because somebody is here.
+
+    Staged in the caller's transaction by every way of signing in, and by
+    `deps.get_current_user` for a token somebody already held. Recorded on the
+    household rather than read from the tokens later, because signing out
+    deletes the token, and the visit with it (#328).
+    """
+    cleared = await db.execute(
+        update(Household)
+        .where(Household.id == household_id, Household.reap_warned_at.is_not(None))
+        .values(reap_warned_at=None)
+        .execution_options(synchronize_session=False)
+    )
+    if cleared.rowcount:
+        log_event("reaping.cancelled", household_id=household_id)
 
 
 class MembershipChanged(Exception):

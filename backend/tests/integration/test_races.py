@@ -372,3 +372,20 @@ class TestWhoIsLeftInAHousehold:
         assert response.status_code == 409
         assert "hand it to another member first" in response.json()["detail"]
         assert len(await self.rows(sessions, Household)) == 2
+
+    async def test_signing_in_as_the_account_is_deleted(self, client, sessions, monkeypatch):
+        person = await register(client, email="gone@example.com", name="Gone")
+        real, deleted = auth_router.verify_password, []
+
+        async def slowly(*args):
+            matched = await real(*args)
+            if not deleted:
+                deleted.append(True)
+                gone = await client.request("DELETE", "/auth/me", json={"password": PASSWORD}, headers=headers(person))
+                assert gone.status_code == 200
+            return matched
+
+        monkeypatch.setattr(auth_router, "verify_password", slowly)
+        response = await client.post("/auth/login", json={"email": "gone@example.com", "password": PASSWORD})
+        assert response.status_code == 401, response.text
+        assert await self.rows(sessions, AuthToken) == []

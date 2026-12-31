@@ -14,6 +14,7 @@ from app.config import get_settings
 from app.database import get_db
 from app.models import AuthToken, User
 from app.observability import log_event
+from app.services.accounts import came_back
 from app.services.security import hash_token
 
 _bearer = HTTPBearer(auto_error=False)
@@ -58,6 +59,8 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
     token.last_used_at = now
+    if token.user.household.reap_warned_at is not None:
+        await came_back(db, token.user.household_id)
     await db.commit()
     # Who this request acted as, for the access log (app/observability.py).
     # Ids only — they mean nothing off this server, unlike an email.
