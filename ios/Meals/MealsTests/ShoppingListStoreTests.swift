@@ -18,6 +18,10 @@ final class FakeShoppingAPI: ShoppingAPI {
     var deleteFailures: [UUID: APIError] = [:]
     /// When set, `fetchList` waits here until it opens: a sync held mid-flight.
     var fetchGate: Gate?
+    /// The same for `addItem`: an add still on its way.
+    var addGate: Gate?
+    /// Adds reach the server, and the signal goes before its answer does.
+    var loseAddReplies = false
     var onArchive: (() -> Void)?
 
     private(set) var patches: [(id: UUID, checked: Bool?, excluded: Bool?, stapleNeeded: Bool?)] = []
@@ -72,9 +76,20 @@ final class FakeShoppingAPI: ShoppingAPI {
 
     func addItem(_ payload: AdhocPayload) async throws -> ListItem {
         try failIfTold()
+        if let addGate { await addGate.wait() }
         if let addFailure { throw addFailure }
         added.append(payload)
         calls.append("add")
+        if loseAddReplies {
+            if let addItemResult {
+                _ = addItemResult(payload)
+            } else {
+                list.items.append(
+                    TestData.item(id: payload.id, name: payload.name, quantity: payload.quantity, unit: payload.unit)
+                )
+            }
+            throw APIError.offline
+        }
         if let addItemResult { return addItemResult(payload) }
         return TestData.item(id: payload.id, name: payload.name, quantity: payload.quantity, unit: payload.unit)
     }
@@ -251,6 +266,24 @@ final class ShoppingListStoreTests: XCTestCase {
         XCTAssertEqual(milkRow?.quantity, 2000, "same name+unit merges in the offline projection")
         XCTAssertEqual(milkRow?.display, "2 l")
         XCTAssertTrue(displayed.contains { $0.name == "bin bags" }, "brand-new item appears offline")
+    }
+
+    /// An add that joined a hidden line stayed hidden with it (#322).
+    func testAnAddBringsBackALineThatWasHidden() async {
+        let milk = TestData.item(name: "milk", checked: true, excluded: true)
+        let oil = TestData.item(name: "olive oil", isStaple: true, stapleNeeded: false)
+        let api = FakeShoppingAPI(list: TestData.payload([milk, oil]))
+        let store = makeStore(api)
+        await store.sync()
+        XCTAssertTrue(store.displayItems.isEmpty)
+
+        api.failWith = .offline
+        store.addAdhoc(name: "milk", quantity: 1, unit: "item")
+        store.addAdhoc(name: "olive oil", quantity: 1, unit: "item")
+
+        XCTAssertEqual(store.displayItems.map(\.id), [milk.id, oil.id])
+        XCTAssertEqual(store.excludedCount, 0)
+        XCTAssertNil(store.displayItems.first?.stapleNeeded, "milk is no staple, so it isn't marked as one")
     }
 
     func testUnitMismatchStaysSeparateOffline() async {
@@ -653,26 +686,241 @@ final class ShoppingListStoreTests: XCTestCase {
         XCTAssertEqual(api.deleted, [bags.id])
     }
 
-    func testDeleteOfJustAddedAdhocFollowsServerRemap() async {
-        // Offline: quick-add "milk" (synthetic id), then delete it. Online,
-        // the server merges the add into an EXISTING line with a different id
-        // — the queued delete must chase it there, same as a check-off would.
-        let serverMilkId = UUID()
+    // MARK: Deleting an add before the server has answered for it (#350)
+
+    private let byHand = ItemSource(adHoc: true, mealName: nil, recipeTitle: nil, quantity: 1)
+    private let notFound = APIError.server(
+        status: 404, detail: "list item not found; fetch current items via GET /shopping-list"
+    )
+
+    /// The partner's milk, on the server and not yet on this phone, and a fake
+    /// that merges an added milk into it the way the server does.
+    private func partnersMilk(on api: FakeShoppingAPI) -> ListItem {
+        let milk = TestData.item(name: "milk", sources: [byHand])
+        api.list.items.append(milk)
+        api.addItemResult = { _ in
+            let index = api.list.items.firstIndex { $0.id == milk.id }!
+            api.list.items[index].quantity = 2
+            return api.list.items[index]
+        }
+        return milk
+    }
+
+    func testDeletingAnUnsentAddLeavesThePartnersLineAlone() async {
         let api = FakeShoppingAPI(list: TestData.payload([]))
-        api.failWith = .offline
         let store = makeStore(api)
-        store.addAdhoc(name: "milk", quantity: 500, unit: "ml")
         await store.sync()
-        let synthetic = store.displayItems.first { $0.name == "milk" }!
-        store.deleteAdhoc(synthetic)
+        let theirs = partnersMilk(on: api)
+
+        api.failWith = .offline
+        store.addAdhoc(name: "milk", quantity: 1, unit: "item")
+        let ours = store.displayItems.first { $0.name == "milk" }!
+        store.toggleChecked(ours)
+        store.deleteAdhoc(ours)
+        XCTAssertTrue(store.displayItems.isEmpty && store.checkedItems.isEmpty)
         await store.sync()
-        XCTAssertEqual(store.pending.count, 2)
 
         api.failWith = nil
-        api.addItemResult = { _ in TestData.item(id: serverMilkId, name: "milk", quantity: 1500, unit: "ml") }
+        api.deleteFailures[ours.id] = notFound
         await store.sync()
 
-        XCTAssertEqual(api.deleted, [serverMilkId], "delete re-targeted to the server's merged item id")
+        XCTAssertTrue(api.added.isEmpty, "an add deleted before it was sent is never sent")
+        XCTAssertTrue(api.patches.isEmpty, "nor is the tick that was on it")
+        XCTAssertTrue(api.deleted.isEmpty, "and nothing of theirs is deleted")
+        XCTAssertEqual(store.displayItems, [theirs])
+        XCTAssertTrue(store.pending.isEmpty)
+        XCTAssertNil(store.errorMessage, "a line that was never there is not a failure to report")
+    }
+
+    func testDeletingAnAddInFlightThatMergesLeavesThePartnersLineAlone() async {
+        let api = FakeShoppingAPI(list: TestData.payload([]))
+        let store = makeStore(api)
+        await store.sync()
+        let theirs = partnersMilk(on: api)
+        let gate = Gate()
+        api.addGate = gate
+
+        store.addAdhoc(name: "milk", quantity: 1, unit: "item")
+        let ours = store.displayItems.first!
+        await until({ gate.waiting == 1 }, "the add to be on its way")
+        store.toggleChecked(ours)
+        store.deleteAdhoc(store.checkedItems.first!)
+        XCTAssertTrue(store.checkedItems.isEmpty, "gone here at once")
+        gate.open()
+        await store.sync()
+
+        XCTAssertEqual(api.added.map(\.id), [ours.id])
+        XCTAssertTrue(api.deleted.isEmpty, "the add merged into their line, so there is nothing of ours to delete")
+        XCTAssertTrue(api.patches.isEmpty, "nor is their line ticked")
+        XCTAssertEqual(store.displayItems.map(\.id), [theirs.id])
+        XCTAssertTrue(store.pending.isEmpty)
+        XCTAssertNil(store.errorMessage)
+    }
+
+    func testDeletingAnAddInFlightThatMadeItsOwnLineDeletesIt() async {
+        let api = FakeShoppingAPI(list: TestData.payload([]))
+        let store = makeStore(api)
+        await store.sync()
+        let gate = Gate()
+        api.addGate = gate
+
+        store.addAdhoc(name: "milk", quantity: 1, unit: "item")
+        let ours = store.displayItems.first!
+        await until({ gate.waiting == 1 }, "the add to be on its way")
+        store.deleteAdhoc(ours)
+        gate.open()
+        await store.sync()
+
+        XCTAssertEqual(api.deleted, [ours.id], "the add landed, so its line has to come off")
+        XCTAssertTrue(store.displayItems.isEmpty)
+        XCTAssertTrue(store.pending.isEmpty)
+    }
+
+    func testAnAddRefusedAfterBeingDeletedIsNotReported() async {
+        let api = FakeShoppingAPI(list: TestData.payload([]))
+        let store = makeStore(api)
+        let gate = Gate()
+        api.addGate = gate
+        api.addFailure = .server(status: 422, detail: "no")
+
+        store.addAdhoc(name: "milk", quantity: 1, unit: "item")
+        let ours = store.displayItems.first!
+        await until({ gate.waiting == 1 }, "the add to be on its way")
+        api.deleteFailures[ours.id] = notFound
+        store.deleteAdhoc(ours)
+        gate.open()
+        await store.sync()
+
+        XCTAssertNil(store.errorMessage)
+        XCTAssertTrue(store.pending.isEmpty)
+    }
+
+    func testDeletingAnAddWhoseReplyWasLostDeletesTheLineItMade() async {
+        let api = FakeShoppingAPI(list: TestData.payload([]))
+        let store = makeStore(api)
+        await store.sync()
+        api.loseAddReplies = true
+
+        store.addAdhoc(name: "milk", quantity: 1, unit: "item")
+        let ours = store.displayItems.first!
+        await store.sync()
+        XCTAssertTrue(store.isOffline)
+        XCTAssertEqual(api.list.items.map(\.id), [ours.id], "it did reach the server")
+        store.deleteAdhoc(ours)
+
+        // Relaunched before the signal is back: the delete has to be on disk.
+        let relaunched = makeStore(api)
+        await relaunched.sync()
+
+        XCTAssertTrue(api.list.items.isEmpty, "dropping both ops would have left the milk on the list")
+        XCTAssertTrue(relaunched.displayItems.isEmpty)
+        XCTAssertTrue(relaunched.pending.isEmpty)
+    }
+
+    func testDeletingAnAddWhoseReplyWasLostSparesALineItMergedInto() async {
+        let api = FakeShoppingAPI(list: TestData.payload([]))
+        let store = makeStore(api)
+        await store.sync()
+        let theirs = partnersMilk(on: api)
+        api.loseAddReplies = true
+
+        store.addAdhoc(name: "milk", quantity: 1, unit: "item")
+        let ours = store.displayItems.first!
+        await store.sync()
+        api.deleteFailures[ours.id] = notFound
+        store.deleteAdhoc(ours)
+        await store.sync()
+
+        XCTAssertTrue(api.deleted.isEmpty)
+        XCTAssertEqual(store.displayItems.map(\.id), [theirs.id])
+        XCTAssertNil(store.errorMessage)
+        XCTAssertTrue(store.pending.isEmpty)
+    }
+
+    func testDeletingALineTakesEveryQueuedAddOnIt() async {
+        // Typed twice, shown as one line: deleting it means both.
+        let api = FakeShoppingAPI(list: TestData.payload([]))
+        let store = makeStore(api)
+        await store.sync()
+        api.failWith = .offline
+        store.addAdhoc(name: "milk", quantity: 1, unit: "item")
+        store.addAdhoc(name: "Milk", quantity: 1, unit: "item")
+        store.addAdhoc(name: "eggs", quantity: 6, unit: "item")
+        store.deleteAdhoc(store.displayItems.first { $0.name == "milk" }!)
+        XCTAssertEqual(store.displayItems.map(\.name), ["eggs"])
+        await store.sync()
+
+        api.failWith = nil
+        await store.sync()
+        XCTAssertEqual(api.added.map(\.name), ["eggs"])
+    }
+
+    func testDeletingAKnownLineTakesTheQueuedAddOnItToo() async {
+        let bags = TestData.item(name: "bin bags", sources: [byHand])
+        let api = FakeShoppingAPI(list: TestData.payload([bags]))
+        let store = makeStore(api)
+        await store.sync()
+        api.failWith = .offline
+        store.addAdhoc(name: "bin bags", quantity: 1, unit: "item")
+        store.deleteAdhoc(store.displayItems.first!)
+        await store.sync()
+
+        api.failWith = nil
+        await store.sync()
+        XCTAssertTrue(api.added.isEmpty)
+        XCTAssertTrue(api.deleted.contains(bags.id), "the line itself was on the list, and was deleted")
+        XCTAssertTrue(store.displayItems.isEmpty)
+    }
+
+    /// `pending-ops.json` exactly as build 39 writes it, holding what that
+    /// build queued for "add milk, tick it, delete it".
+    func testAQueueFromTheInstalledBuildStillReplaysAndSparesTheMergedLine() async throws {
+        let add = UUID()
+        let json = """
+        {"ops": [
+          {"addAdhoc": {"id": "\(add)", "name": "milk", "quantity": 1, "unit": "item"}},
+          {"setChecked": {"id": "\(UUID())", "itemID": "\(add)", "value": true}},
+          {"deleteItem": {"id": "\(UUID())", "itemID": "\(add)"}}
+        ], "held": []}
+        """
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try Data(json.utf8).write(to: tempDir.appending(path: "pending-ops.json"))
+        let api = FakeShoppingAPI(list: TestData.payload([]))
+        let theirs = partnersMilk(on: api)
+
+        let store = makeStore(api)
+        XCTAssertEqual(store.pending.count, 3)
+        await store.sync()
+
+        XCTAssertEqual(api.added.map(\.id), [add])
+        XCTAssertTrue(api.deleted.isEmpty)
+        XCTAssertTrue(api.patches.isEmpty)
+        XCTAssertEqual(store.displayItems.map(\.id), [theirs.id])
+        XCTAssertTrue(store.pending.isEmpty)
+    }
+
+    func testDeletingALineSomebodyElseDeletedFirstIsNotAnError() async {
+        let bags = TestData.item(name: "bin bags", sources: [byHand])
+        let api = FakeShoppingAPI(list: TestData.payload([bags]))
+        let store = makeStore(api)
+        await store.sync()
+        api.list.items = []
+        api.deleteFailures[bags.id] = notFound
+        store.deleteAdhoc(bags)
+        await store.sync()
+        XCTAssertNil(store.errorMessage)
+        XCTAssertTrue(store.pending.isEmpty)
+    }
+
+    func testAProxys404KeepsTheDelete() async {
+        let bags = TestData.item(name: "bin bags", sources: [byHand])
+        let api = FakeShoppingAPI(list: TestData.payload([bags]))
+        let store = makeStore(api)
+        await store.sync()
+        api.deleteFailures[bags.id] = .server(status: 404, detail: APIClient.unexplainedDetail(status: 404))
+        store.deleteAdhoc(bags)
+        await store.sync()
+        XCTAssertEqual(store.pending.count, 1, "that 404 was not the API's, so it says nothing about the line")
     }
 
     func testRejectedDeleteIsDroppedAndTruthRestored() async {
@@ -1257,13 +1505,13 @@ final class QuickAddAndDisplayTests: XCTestCase {
     func testQuickAddCatchesWhatTheServerWouldRefuse() {
         let refused = [
             "milk 4 pints", "butter 2 sticks", "mince 1 lbs", "flour 2 cups",
-            "milk 0 l", "milk -1 l", "milk inf l", "milk nan ml", "rice 1 kg,",
+            "milk 0 l", "milk -1 l", "rice 1 kg,", "2 cups flour", "2cups flour", "milk 10 fl oz",
         ]
         for text in refused {
             let (name, quantity, unit) = ShoppingListView.parseQuickAdd(text)
             XCTAssertNotNil(ShoppingListStore.adhocRejection(name: name, quantity: quantity, unit: unit), text)
         }
-        for text in ["milk 2 l", "oil 3 tablespoons", "bin bags", "6 eggs", "2 tins chopped tomatoes", "frozen peas 200g"] {
+        for text in ["milk 2 l", "nan bread", "milk inf l", "2 red onions", "oil 3 tablespoons", "bin bags", "6 eggs", "2 tins chopped tomatoes", "frozen peas 200g"] {
             let (name, quantity, unit) = ShoppingListView.parseQuickAdd(text)
             XCTAssertNil(ShoppingListStore.adhocRejection(name: name, quantity: quantity, unit: unit), text)
         }

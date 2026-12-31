@@ -103,4 +103,62 @@ final class MealTimesTests: XCTestCase {
         XCTAssertTrue(decoded.showWhenEmpty)
         XCTAssertEqual(decoded.dinner, .hours(17, 30, to: 18, 30))
     }
+
+    // MARK: Dismissed stays dismissed (#352)
+
+    private func dinner(_ options: [String], from hour: Int = 17, day: Int = 28) -> PlannedMealTime {
+        PlannedMealTime(time: .dinner, start: at(hour, 30, day: day), end: at(hour + 1, 30, day: day), options: options)
+    }
+
+    private func dismissal(of meal: PlannedMealTime) -> MealTimeDismissals.Dismissal {
+        .init(slot: meal.time.rawValue, start: meal.start, end: meal.end, options: meal.options)
+    }
+
+    func testADismissedMealTimeStaysDismissedAcrossLaunches() {
+        let defaults = UserDefaults(suiteName: #function)!
+        defer { defaults.removePersistentDomain(forName: #function) }
+        XCTAssertFalse(MealTimeDismissals.load(from: defaults).covers(dinner(["Curry"])))
+
+        var dismissals = MealTimeDismissals()
+        dismissals.note("a", dismissal(of: dinner(["Curry"])))
+        dismissals.save(to: defaults)
+
+        var relaunched = MealTimeDismissals.load(from: defaults)
+        // The system no longer lists the activity; the dismissal stands.
+        relaunched.prune(now: at(18), listed: [])
+        XCTAssertTrue(relaunched.covers(dinner(["Curry"])))
+    }
+
+    func testNewHoursOrAnotherMealMayShowAfterADismissal() {
+        var dismissals = MealTimeDismissals()
+        dismissals.note("a", dismissal(of: dinner(["Curry", "Soup"])))
+        XCTAssertFalse(dismissals.covers(dinner(["Curry", "Soup"], from: 19)), "moved to a later time")
+        XCTAssertFalse(dismissals.covers(dinner(["Curry", "Soup"], day: 29)), "tomorrow's")
+        XCTAssertFalse(dismissals.covers(dinner(["Pie"])), "a different meal")
+        XCTAssertFalse(dismissals.covers(dinner(["Curry", "Pie"])), "something new on offer")
+        XCTAssertTrue(dismissals.covers(dinner(["Soup"])), "the curry was cooked, which is no reason to come back")
+    }
+
+    func testAnActivityTheAppEndedIsNotADismissal() {
+        var dismissals = MealTimeDismissals()
+        dismissals.willEnd("a")
+        dismissals.note("a", dismissal(of: dinner(["Curry"])))
+        XCTAssertFalse(dismissals.covers(dinner(["Curry"])), "turned off in settings and on again, it has to come back")
+    }
+
+    func testOldDismissalsArePruned() {
+        var dismissals = MealTimeDismissals()
+        dismissals.willEnd("gone")
+        dismissals.willEnd("listed")
+        dismissals.note("a", dismissal(of: dinner(["Curry"])))
+        dismissals.note("a", dismissal(of: dinner(["Curry"])))
+        XCTAssertEqual(dismissals.dismissed.count, 1, "noted on every pass, kept once")
+
+        dismissals.prune(now: at(18), listed: ["listed"])
+        XCTAssertEqual(dismissals.dismissed.count, 1, "still under way")
+        XCTAssertEqual(dismissals.endedHere, ["listed"])
+
+        dismissals.prune(now: at(18, 30), listed: [])
+        XCTAssertEqual(dismissals, MealTimeDismissals())
+    }
 }

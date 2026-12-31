@@ -328,8 +328,9 @@ struct RecipeDetailView: View {
             }
 
             Section {
-                ForEach(Array(recipe.ingredients.enumerated()), id: \.element.id) { index, line in
-                    IngredientLineRow(line: line) { reloadKey += 1 }
+                ForEach(recipe.ingredients.rows) { row in
+                    let index = row.index
+                    IngredientLineRow(line: row.line) { reloadKey += 1 }
                         // The drag is a long press, which VoiceOver can't make.
                         .accessibilityAction(named: "Move up") {
                             if index > 0 { moveIngredients(from: IndexSet(integer: index), to: index - 1) }

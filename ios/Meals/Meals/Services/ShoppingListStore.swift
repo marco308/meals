@@ -29,6 +29,10 @@ enum PendingOp: Codable, Equatable, Identifiable {
         }
     }
 
+    func isDelete(of line: UUID) -> Bool {
+        if case .deleteItem(_, line) = self { true } else { false }
+    }
+
     /// The same op, aimed at `new` if it was aimed at `old`.
     func retargeted(from old: UUID, to new: UUID) -> PendingOp {
         switch self {
@@ -38,6 +42,12 @@ enum PendingOp: Codable, Equatable, Identifiable {
         case .deleteItem(let id, old): .deleteItem(id: id, itemID: new)
         default: self
         }
+    }
+}
+
+private extension APIError {
+    var isNotFound: Bool {
+        if case .server(404, _) = self { true } else { false }
     }
 }
 
@@ -291,20 +301,24 @@ final class ShoppingListStore {
         case .deleteItem(_, let itemID):
             items.removeAll { $0.id == itemID }
         case .addAdhoc(let id, let name, let quantity, let unit):
-            let canonical = name.lowercased().trimmingCharacters(in: .whitespaces)
-            if let index = items.firstIndex(where: { $0.name == canonical && $0.unit == unit }) {
+            if let index = Self.lineIndex(for: name, unit, in: items) {
                 if let quantity {
                     items[index].quantity = (items[index].quantity ?? 0) + quantity
                     items[index].display = Self.displayQuantity(items[index].quantity, unit)
                 }
+                // Adding by hand says "I need this", so the line shows whatever
+                // was hiding it: ticked, "already have", or a staple nobody had
+                // marked low. The server's rule too (#322).
                 items[index].checked = false
+                items[index].excluded = false
+                if items[index].isStaple { items[index].stapleNeeded = true }
                 items[index].sources.append(ItemSource(adHoc: true, mealName: nil, recipeTitle: nil, quantity: quantity))
             } else {
                 items.append(
                     ListItem(
                         id: id,
                         ingredientId: id,
-                        name: canonical,
+                        name: Self.lineName(name),
                         aisle: "❓",
                         aisleLabel: "Unknown",
                         isStaple: false,
@@ -318,6 +332,16 @@ final class ShoppingListStore {
                 )
             }
         }
+    }
+
+    private nonisolated static func lineName(_ name: String) -> String {
+        name.lowercased().trimmingCharacters(in: .whitespaces)
+    }
+
+    /// The line an ad-hoc add joins here, if there is one.
+    private nonisolated static func lineIndex(for name: String, _ unit: String?, in items: [ListItem]) -> Int? {
+        let name = lineName(name)
+        return items.firstIndex { $0.name == name && $0.unit == unit }
     }
 
     nonisolated static func displayQuantity(_ quantity: Double?, _ unit: String?) -> String {
@@ -440,12 +464,44 @@ final class ShoppingListStore {
     /// Delete a line added by hand (Q22) — a typo'd quick-add, mostly. Only
     /// offered when every source is ad-hoc: meal-sourced lines come off by
     /// taking the meal off the plan, and the server would 409 anyway.
+    ///
+    /// Adds still queued for the line are never sent (again) (#350): sent and
+    /// then deleted, one can merge into a line somebody else put there, and the
+    /// delete takes theirs. An add may have reached the server all the same, its
+    /// request still in flight or its reply lost, so each leaves a delete behind
+    /// addressed to its own id. That is the only line it can have made: if it
+    /// never arrived, or merged into another, there is no such line and the
+    /// 404 is the answer we want (`replay`).
     func deleteAdhoc(_ item: ListItem) {
-        enqueue(.deleteItem(id: UUID(), itemID: item.id))
+        let adds = pendingAdds(on: item.id)
+        pending.removeAll { adds.contains($0.id) || $0.itemID.map(adds.contains) == true }
+        tickHistory.removeAll { $0 == item.id }
+        var gone = adds
+        if !adds.contains(item.id) { gone.append(item.id) }
+        enqueue(gone.map { .deleteItem(id: UUID(), itemID: $0) })
+    }
+
+    /// The queued adds shown as part of a line: the one standing in for it,
+    /// and any that joined it.
+    private func pendingAdds(on lineID: UUID) -> [UUID] {
+        var items = cache?.payload.items ?? []
+        var adds: [UUID] = []
+        for op in pending {
+            if case .addAdhoc(let id, let name, _, let unit) = op {
+                let line = Self.lineIndex(for: name, unit, in: items).map { items[$0].id } ?? id
+                if line == lineID { adds.append(id) }
+            }
+            apply(op, to: &items)
+        }
+        return adds
     }
 
     private func enqueue(_ op: PendingOp) {
-        pending.append(op)
+        enqueue([op])
+    }
+
+    private func enqueue(_ ops: [PendingOp]) {
+        pending += ops
         persistQueue()
         Task { await sync() }
     }
@@ -618,7 +674,11 @@ final class ShoppingListStore {
                     // The server read it and said no; it will say no again.
                     // Drop it rather than wedge the queue, and say why: the
                     // refetch below restores truth.
-                    report(refusalMessage(for: op, detail: detail))
+                    // Unless the op went while it was in flight (an add since
+                    // deleted): nobody is waiting to hear about that one.
+                    if pending.contains(where: { $0.id == op.id }) {
+                        report(refusalMessage(for: op, detail: detail))
+                    }
                     pending.removeAll { $0.id == op.id }
                     persistQueue()
                 case .retryLater(let offline):
@@ -744,7 +804,11 @@ final class ShoppingListStore {
         case .addAdhoc(let id, let name, let quantity, let unit):
             return .added(try await client.addItem(AdhocPayload(id: id, name: name, quantity: quantity, unit: unit)))
         case .deleteItem(_, let itemID):
-            try await client.deleteItem(id: itemID)
+            do {
+                try await client.deleteItem(id: itemID)
+            } catch let error as APIError where error.refusal != nil && error.isNotFound {
+                // Already gone, or an add that never made a line of its own.
+            }
             return .deleted
         }
     }
@@ -762,10 +826,17 @@ final class ShoppingListStore {
             }
         case .added(let item):
             if item.id != op.id {
-                // Merged into a line the server already had: later ops aimed
-                // at our stand-in id follow it there.
-                pending = pending.map { $0.retargeted(from: op.id, to: item.id) }
-                tickHistory = tickHistory.map { $0 == op.id ? item.id : $0 }
+                // Merged into a line the server already had. Later ops aimed
+                // at our stand-in id follow it there, except when the add has
+                // been deleted since (while it was in flight, or by a build
+                // that queued both): that line is somebody else's, so nothing
+                // meant for ours may touch it (#350).
+                if pending.contains(where: { $0.isDelete(of: op.id) }) {
+                    pending.removeAll { $0.itemID == op.id }
+                } else {
+                    pending = pending.map { $0.retargeted(from: op.id, to: item.id) }
+                    tickHistory = tickHistory.map { $0 == op.id ? item.id : $0 }
+                }
             }
             if let index = cache?.payload.items.firstIndex(where: { $0.id == item.id }) {
                 cache?.payload.items[index] = item

@@ -113,7 +113,7 @@ struct CookModeView: View {
                 Text("Nothing new from the ingredients list.")
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(step.ingredients) { ingredient in
+                ForEach(Array(step.ingredients.enumerated()), id: \.offset) { _, ingredient in
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         Text(ingredient.amount ?? "")
                             .font(.body.monospacedDigit().weight(.semibold))
@@ -133,18 +133,13 @@ struct CookModeView: View {
 
     /// The recipe's other lines, ticked when an earlier step has used them.
     private func rest(_ step: RecipeStep, index: Int) -> some View {
-        let here = Set(step.ingredients.map(\.ingredientId))
         let used = Set(steps.prefix(index).flatMap { $0.ingredients.map(\.ingredientId) })
-        var seen = Set<UUID>()
-        let others = recipe.ingredients.filter { line in
-            guard !here.contains(line.ingredientId), !seen.contains(line.ingredientId) else { return false }
-            seen.insert(line.ingredientId)
-            return true
-        }
+        let others = recipe.rows(besides: step)
         return VStack(alignment: .leading, spacing: 6) {
             if !others.isEmpty {
                 Text("Everything else").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-                ForEach(others) { line in
+                ForEach(others) { row in
+                    let line = row.line
                     let done = used.contains(line.ingredientId)
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         Text(line.display)

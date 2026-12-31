@@ -261,7 +261,9 @@ instrumentation a new feature usually needs.
   density table keeps a line per dimension, by design. `units.py` is also the one list of unit words
   (`NATURAL_UNITS`, `CONTAINER_UNITS`, `UNIT_SYNONYMS`): the line parser
   (`services/ingredient_lines.py`) builds its regexes from them, so a new unit
-  is one entry there, never a second list.
+  is one entry there, never a second list. The one copy is `MealsUnits.known`
+  in the iPhone app's `Quantity.swift`, because quick add parses offline;
+  `tests/unit/test_ios_quick_add.py` fails until it has the new word too.
 - **Parse once, reuse forever** (Q3). `source_url` is unique per household and
   is the cache key: re-posting a known URL returns the stored recipe with 200,
   never a duplicate, and never clobbers a recipe with `edited=True`. Ingestion
@@ -287,8 +289,10 @@ instrumentation a new feature usually needs.
   included, and item ids are honoured unless already taken. iOS
   `ShoppingListStore` renders *server truth + queued `PendingOp`s*, persists
   both to disk, and replays ops in order — changes there must preserve
-  idempotency and id-remapping. Only a refusal the API itself wrote drops an
-  op (400/403/404/409/410/422 *with* a `{"detail": …}` body, see
+  idempotency and id-remapping. Deleting an add the server hasn't answered for
+  replaces it with a delete for the add's *own* id, never for a line it merged
+  into, which is somebody else's (#350); a 404 to a delete is success. Only a
+  refusal the API itself wrote drops an op (400/403/404/409/410/422 *with* a `{"detail": …}` body, see
   `APIError.refusal`), and the list shows its sentence; a 5xx, 408, 429, a
   proxy's page or an unreadable reply keeps the op and retries with backoff,
   and a 401 signs out and keeps it. The cache and queue are stamped with their

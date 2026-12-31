@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Meals
 
@@ -69,5 +70,55 @@ final class CookStepsDecodingTests: XCTestCase {
         let recipe = try APIClient.decoder().decode(Recipe.self, from: Data(json.utf8))
         XCTAssertTrue(recipe.cookSteps.isEmpty)
         XCTAssertFalse(recipe.stepsWrittenByAssistant)
+    }
+}
+
+/// Butter for the pastry and butter for the filling are two lines of one food,
+/// and used to share an id (#349).
+final class RepeatedIngredientTests: XCTestCase {
+    private let butter = UUID()
+    private let flour = UUID()
+
+    private func line(_ id: UUID, _ name: String, _ grams: Double) -> RecipeLine {
+        RecipeLine(
+            ingredientId: id, name: name, aisle: "🥛", isStaple: false,
+            quantity: grams, unit: "g", display: "\(Int(grams)) g", raw: nil
+        )
+    }
+
+    private func recipe(steps: [RecipeStep] = []) -> Recipe {
+        Recipe(
+            id: UUID(), title: "Tart", sourceUrl: nil, servings: nil, prepMinutes: nil, cookMinutes: nil,
+            imageUrl: nil, instructions: nil, tags: [], parseSource: "manual", edited: false,
+            ingredients: [line(butter, "butter", 100), line(flour, "flour", 200), line(butter, "butter", 30)],
+            steps: steps
+        )
+    }
+
+    private func step(using ids: [UUID]) -> RecipeStep {
+        RecipeStep(
+            number: 1, section: nil, text: "", spoken: "",
+            ingredients: ids.map { StepIngredient(ingredientId: $0, name: "", amount: nil) }
+        )
+    }
+
+    func testEveryLineHasItsOwnIdentity() {
+        let rows = recipe().ingredients.rows
+        XCTAssertEqual(Set(rows.map(\.id)).count, 3)
+        XCTAssertEqual(rows.map(\.index), [0, 1, 2])
+        XCTAssertEqual(rows.map(\.line.display), ["100 g", "200 g", "30 g"])
+    }
+
+    func testALineKeepsItsIdentityWhenDragged() {
+        var lines = recipe().ingredients
+        let flourRow = lines.rows[1].id
+        lines.move(fromOffsets: [1], toOffset: 0)
+        XCTAssertEqual(lines.rows[0].id, flourRow)
+    }
+
+    func testEverythingElseShowsBothLinesOfAFood() {
+        let recipe = recipe()
+        XCTAssertEqual(recipe.rows(besides: step(using: [flour])).map(\.line.display), ["100 g", "30 g"])
+        XCTAssertEqual(recipe.rows(besides: step(using: [butter])).map(\.line.display), ["200 g"])
     }
 }
