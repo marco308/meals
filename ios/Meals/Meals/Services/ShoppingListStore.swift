@@ -306,7 +306,12 @@ final class ShoppingListStore {
                     items[index].quantity = (items[index].quantity ?? 0) + quantity
                     items[index].display = Self.displayQuantity(items[index].quantity, unit)
                 }
+                // Adding by hand says "I need this", so the line shows whatever
+                // was hiding it: ticked, "already have", or a staple nobody had
+                // marked low. The server's rule too (#322).
                 items[index].checked = false
+                items[index].excluded = false
+                if items[index].isStaple { items[index].stapleNeeded = true }
                 items[index].sources.append(ItemSource(adHoc: true, mealName: nil, recipeTitle: nil, quantity: quantity))
             } else {
                 items.append(

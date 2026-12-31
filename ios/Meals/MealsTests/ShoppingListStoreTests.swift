@@ -268,6 +268,24 @@ final class ShoppingListStoreTests: XCTestCase {
         XCTAssertTrue(displayed.contains { $0.name == "bin bags" }, "brand-new item appears offline")
     }
 
+    /// An add that joined a hidden line stayed hidden with it (#322).
+    func testAnAddBringsBackALineThatWasHidden() async {
+        let milk = TestData.item(name: "milk", checked: true, excluded: true)
+        let oil = TestData.item(name: "olive oil", isStaple: true, stapleNeeded: false)
+        let api = FakeShoppingAPI(list: TestData.payload([milk, oil]))
+        let store = makeStore(api)
+        await store.sync()
+        XCTAssertTrue(store.displayItems.isEmpty)
+
+        api.failWith = .offline
+        store.addAdhoc(name: "milk", quantity: 1, unit: "item")
+        store.addAdhoc(name: "olive oil", quantity: 1, unit: "item")
+
+        XCTAssertEqual(store.displayItems.map(\.id), [milk.id, oil.id])
+        XCTAssertEqual(store.excludedCount, 0)
+        XCTAssertNil(store.displayItems.first?.stapleNeeded, "milk is no staple, so it isn't marked as one")
+    }
+
     func testUnitMismatchStaysSeparateOffline() async {
         let byCount = TestData.item(name: "onion", quantity: 2, unit: "item")
         let api = FakeShoppingAPI(list: TestData.payload([byCount]))
