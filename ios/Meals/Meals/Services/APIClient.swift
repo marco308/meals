@@ -4,7 +4,14 @@ enum APIError: LocalizedError, Equatable {
     case server(status: Int, detail: String)
     case unauthorized(detail: String)
     case upgradeRequired(detail: String)
+    /// No connection: the phone itself couldn't get a request out.
     case offline
+    /// The phone has a connection and this server couldn't be reached over
+    /// it: a name that doesn't resolve, a refused connection, a certificate
+    /// iOS won't accept. Somebody setting up their own server needs to be told
+    /// which (#353). Cached copies stand in for it exactly as they do for
+    /// `.offline` (`isConnectivity`), and the shopping list keeps its queue.
+    case unreachable(reason: String)
     case invalidURL
 
     var errorDescription: String? {
@@ -16,6 +23,7 @@ enum APIError: LocalizedError, Equatable {
         // list has a queue that can keep that promise (Q11), and this error is
         // raised on every path (#33).
         case .offline: "You're offline."
+        case .unreachable(let reason): reason
         case .invalidURL: "That server address can't be used. It should look like https://meals.example.com."
         }
     }
@@ -77,6 +85,12 @@ struct APIClient: Sendable {
     var baseURL: URL?
     var token: String?
     var session: URLSession = .shared
+    /// Whether a token is still the one the app is signed in with. A 401 to a
+    /// request sent with one that no longer is (the password was changed, or
+    /// somebody else signed in, while it was in flight) says nothing about the
+    /// session there is now, so it is a `CancellationError` rather than
+    /// something that could sign it out (#348).
+    var isCurrentToken: (@MainActor @Sendable (String) -> Bool)?
 
     static func decoder() -> JSONDecoder {
         let decoder = JSONDecoder()
@@ -130,13 +144,18 @@ struct APIClient: Sendable {
         do {
             (data, response) = try await session.data(for: urlRequest)
         } catch {
-            throw APIError.offline
+            // A screen that was left, not a problem with the connection.
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
+            throw Self.transportError(error, host: urlRequest.url?.host(percentEncoded: false))
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status < 400 else {
             let detail = Self.errorDetail(from: data) ?? Self.unexplainedDetail(status: status)
             switch status {
             case 401:
+                if let token, let isCurrentToken, await !isCurrentToken(token) { throw CancellationError() }
                 throw APIError.unauthorized(detail: detail)
             case 426:
                 NotificationCenter.default.post(
@@ -150,6 +169,52 @@ struct APIClient: Sendable {
             }
         }
         return data
+    }
+
+    /// What a request that got no reply at all means. Only codes that say the
+    /// phone has no usable connection are `.offline`; everything else names
+    /// this server and what to check. A timeout is one of those: a wrong
+    /// address on the local network times out, and "You're offline" would send
+    /// its owner looking in the wrong place.
+    static func transportError(_ error: any Error, host: String?) -> APIError {
+        let server = host ?? "the server"
+        guard let error = error as? URLError else { return .unreachable(reason: error.localizedDescription) }
+        switch error.code {
+        case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .internationalRoamingOff, .callIsActive:
+            return .offline
+        case .timedOut:
+            return .unreachable(
+                reason: "No answer from \(server) in time. Check your signal, and that the server is running."
+            )
+        case .cannotFindHost, .dnsLookupFailed:
+            return .unreachable(
+                reason: "Can't find \(server). Check the server address, and that this network can look it up."
+            )
+        case .cannotConnectToHost:
+            return .unreachable(
+                reason: "Can't connect to \(server). Check that the server is running, and the port if its address has one."
+            )
+        case .serverCertificateHasBadDate, .serverCertificateNotYetValid:
+            return .unreachable(
+                reason: "The certificate for \(server) is out of date, or this phone's clock is wrong."
+            )
+        case .serverCertificateUntrusted, .serverCertificateHasUnknownRoot:
+            return .unreachable(
+                reason: "This phone doesn't trust the certificate for \(server). It has to match that name and "
+                    + "come from an authority the phone trusts."
+            )
+        case .secureConnectionFailed:
+            return .unreachable(
+                reason: "Couldn't make a secure connection to \(server). Check its certificate, and that it "
+                    + "serves https on that port."
+            )
+        case .appTransportSecurityRequiresSecureConnection:
+            return .unreachable(
+                reason: "iOS only allows http to a server on your own network. Use an https address for \(server)."
+            )
+        default:
+            return .unreachable(reason: error.localizedDescription)
+        }
     }
 
     /// What an error says when its body isn't the API's `{"detail": …}`: a

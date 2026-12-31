@@ -50,7 +50,7 @@ struct MealsView: View {
                     // the same (#33).
                     if store.isOffline && store.mealLibrary.isEmpty {
                         ContentUnavailableView(
-                            "Offline",
+                            "Can't reach the server",
                             systemImage: "wifi.slash",
                             description: Text("No saved copy of the meals yet. They'll be here once you've loaded them online.")
                         )
@@ -155,6 +155,7 @@ struct MealsView: View {
         async let library: Void = store.loadMealLibrary()
         async let plan: Void = store.refresh()
         _ = await (library, plan)
+        guard !Task.isCancelled else { return }  // left the tab: nothing was learned
         loaded = true
         // A failed read is said here, not left for the Plan tab's alert.
         if let problem = store.errorMessage {

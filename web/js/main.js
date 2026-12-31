@@ -1,7 +1,7 @@
 // Shell and router. Hash routing, so the server only ever serves /app/ and
 // its assets — deep links (#/recipes/…) never need server-side routes.
 
-import { api, session } from "./api.js";
+import { api, session, signOut } from "./api.js";
 import { html, render, toast } from "./dom.js";
 import { finishSso } from "./sso.js";
 import { renderCookMode } from "./views/cook.js";
@@ -75,21 +75,13 @@ function renderShell() {
   contentRoot = shell.querySelector("#view");
 }
 
-// Forgetting the token here is not enough on its own: the session stayed valid
-// on the server for the rest of its 30 days, which is what a token copied off a
-// shared computer needs. The request is dispatched (with the token still in
-// its header) before the token is dropped, and not awaited — a server that is
-// down must not keep somebody signed in.
-function signOut() {
-  api("/auth/logout", { method: "POST" }).catch(() => {});
-  session.clear();
-  window.location.hash = "#/login";
-}
-
 function markActive(hash) {
   for (const link of shell.querySelectorAll("[data-nav]")) {
     const item = NAV.find((n) => n.hash === link.getAttribute("href"));
-    link.classList.toggle("active", item.match.test(hash));
+    const active = item.match.test(hash);
+    link.classList.toggle("active", active);
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
   }
 }
 
@@ -140,11 +132,11 @@ async function route() {
     const match = hash.match(pattern);
     if (match) {
       document.title = `${title} · YAMP`;
-      try {
-        await handler(contentRoot, match);
-      } catch (error) {
-        toast(error.detail || error.message, "error");
-      }
+      // Each visit gets an element of its own, so a page still loading when
+      // you leave it has nowhere left to draw (dom.js `page`, #339).
+      const view = document.createElement("div");
+      contentRoot.replaceChildren(view);
+      await handler(view, match);
       return;
     }
   }
@@ -152,6 +144,12 @@ async function route() {
 }
 
 window.addEventListener("hashchange", route);
+
+// The safety net under dom.js `action` and `page`: anything that fails with
+// nobody watching is still said out loud (#340).
+window.addEventListener("unhandledrejection", (event) => {
+  toast(event.reason?.detail || event.reason?.message || "Something went wrong. Reload the page and try again.", "error");
+});
 
 // "/" focuses the search box on list views, like every good big-screen tool.
 window.addEventListener("keydown", (event) => {

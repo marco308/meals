@@ -34,7 +34,8 @@ class FreezerAddIn(BaseModel):
 class FreezerItemUpdate(BaseModel):
     """Correct a batch: set the portions left outright, rename it, change the
     note or the date. To eat from it use POST /freezer/{item_id}/take, which
-    also clears the batch when the last portion goes."""
+    also clears the batch when the last portion goes; to put more in it, POST
+    /freezer/{item_id}/add."""
 
     label: str | None = Field(default=None, min_length=1, max_length=300)
     portions: int | None = Field(default=None, ge=1, le=MAX_PORTIONS)
@@ -43,6 +44,10 @@ class FreezerItemUpdate(BaseModel):
 
 
 class FreezerTakeIn(BaseModel):
+    portions: int = Field(default=1, ge=1, le=MAX_PORTIONS)
+
+
+class FreezerMoreIn(BaseModel):
     portions: int = Field(default=1, ge=1, le=MAX_PORTIONS)
 
 

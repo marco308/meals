@@ -4,7 +4,7 @@ from typing import Literal
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
-from sqlalchemy import nullsfirst, select
+from sqlalchemy import false, nullsfirst, select, true, update
 from sqlalchemy.exc import IntegrityError
 
 from app import limits
@@ -90,6 +90,13 @@ def _ask_assistant_if_wanted(request: Request, db: DbSession, user, recipe: Reci
     if fingerprint == before:
         return
     assistant.schedule(db.bind, recipe.id, fingerprint, base_url(request))
+
+
+def _takes_at_most(recipe: Recipe, minutes: int) -> bool:
+    """Whether the times a recipe states add up to no more than this. One that
+    states neither might take all day, so it is no answer to "something quick"."""
+    known = [part for part in (recipe.prep_minutes, recipe.cook_minutes) if part is not None]
+    return bool(known) and sum(known) <= minutes
 
 
 def _sort_order(sort: str) -> tuple:
@@ -220,7 +227,9 @@ async def list_recipes(
     db: DbSession,
     search: str | None = Query(default=None, max_length=300),
     tag: str | None = Query(default=None, max_length=50),
-    max_total_minutes: int | None = Query(default=None, ge=1),
+    max_total_minutes: int | None = Query(
+        default=None, ge=1, description="prep plus cook time; a recipe that states neither is left out"
+    ),
     sort: Literal["title", "most_cooked", "least_recently_cooked"] = Query(
         default="title",
         description=(
@@ -231,13 +240,13 @@ async def list_recipes(
 ) -> list[RecipeSummary]:
     query = select(Recipe).where(Recipe.household_id == user.household_id).order_by(*_sort_order(sort))
     if search:
-        query = query.where(Recipe.title.ilike(f"%{search}%"))
+        query = query.where(Recipe.title.icontains(search, autoescape=True))
     result = await db.execute(query)
     recipes = list(result.scalars())
     if tag:
         recipes = [r for r in recipes if any(t.lower() == tag.lower() for t in (r.tags or []))]
     if max_total_minutes is not None:
-        recipes = [r for r in recipes if ((r.prep_minutes or 0) + (r.cook_minutes or 0)) <= max_total_minutes]
+        recipes = [r for r in recipes if _takes_at_most(r, max_total_minutes)]
     return [recipe_summary(recipe) for recipe in recipes]
 
 
@@ -292,6 +301,17 @@ async def update_recipe(
     return recipe_out(fresh)
 
 
+def _edited_here(recipe: Recipe) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail=(
+            f"'{recipe.title}' has been edited here, and re-parsing would replace those corrections "
+            "with whatever the page says now. Confirm with the household first, then send "
+            '{"force": true} to re-parse anyway.'
+        ),
+    )
+
+
 @router.post("/{recipe_id}/reparse", response_model=RecipeOut)
 async def reparse_recipe(
     recipe_id: uuid.UUID, payload: ReparseIn, user: CurrentUser, db: DbSession, request: Request
@@ -311,7 +331,8 @@ async def reparse_recipe(
     curation lives on the ingredient, not on the recipe line.
 
     **A recipe you have edited here is refused with a 409**, because the page
-    would silently overwrite your corrections. Send `{"force": true}` to
+    would silently overwrite your corrections. That includes an edit saved
+    while the page was being read. Send `{"force": true}` to
     re-parse it anyway; it then counts as a clean parse again, not an edited
     recipe. Failures leave the stored recipe exactly as it was, and read like
     ingestion's: a 422 telling you to read the page yourself and
@@ -328,14 +349,7 @@ async def reparse_recipe(
             ),
         )
     if recipe.edited and not payload.force:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"'{recipe.title}' has been edited here, and re-parsing would replace those corrections "
-                "with whatever the page says now. Confirm with the household first, then send "
-                '{"force": true} to re-parse anyway.'
-            ),
-        )
+        raise _edited_here(recipe)
 
     require_verified_email(user, "re-reading a recipe from its URL")
     host = _host_of(recipe.source_url)
@@ -361,13 +375,31 @@ async def reparse_recipe(
         log_event("recipe.reparsed", outcome="no_jsonld", host=host, recipe_id=recipe.id)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    # The page took as long as it took, so what was read before the fetch says
+    # nothing about the recipe now (#321). One conditional UPDATE decides, and
+    # holds the row until the commit, so an edit is either seen here or lands on
+    # top of the page. The stored recipe is the page again, so it stops being
+    # "edited here": whatever edits there were are what force: true discards.
+    claimed = await db.execute(
+        update(Recipe)
+        .where(
+            Recipe.id == recipe_id,
+            Recipe.household_id == user.household_id,
+            true() if payload.force else Recipe.edited == false(),
+        )
+        .values(parse_source="jsonld", edited=False)
+        .execution_options(synchronize_session=False)
+    )
+    recipe = await get_recipe(db, user.household_id, recipe_id)
+    if recipe is None:
+        raise HTTPException(
+            status_code=404,
+            detail="this recipe was deleted while its page was being read; browse the library via GET /recipes",
+        )
+    if claimed.rowcount == 0:
+        raise _edited_here(recipe)
     before = recipe_fingerprint(recipe)
     await update_recipe_from_payload(db, recipe, recipe_payload)
-    recipe.parse_source = "jsonld"
-    # The stored recipe is the page again, so it is no longer "edited here" —
-    # whatever edits there were are what force: true just discarded.
-    recipe.edited = False
-    await db.flush()
     await _resync_meals_using(db, user.household_id, recipe)
     await db.commit()
     log_event("recipe.reparsed", outcome="parsed", host=host, recipe_id=recipe.id)

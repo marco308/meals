@@ -168,6 +168,74 @@ class TestTheWholeLife:
         async with sessions() as db:
             assert (await db.execute(select(Household))).scalars().one().reap_warned_at is None
 
+    @pytest.fixture
+    async def warned(self, client, outbox, sessions) -> dict:
+        """Somebody warned ten days ago, still holding a session."""
+        auth = await register(client, email="back@example.com")
+        await rewind(sessions, 31)
+        assert [n.kind for n in await run(sessions)] == [reaping.WARNING]
+        await rewind(sessions, 10)
+        return auth
+
+    async def _survives(self, sessions) -> None:
+        await rewind(sessions, 10)  # past the original grace period
+        assert reaping.REAP not in [n.kind for n in await run(sessions)]
+        assert await households(sessions) == 1
+
+    async def test_signing_in_and_out_again_still_counts(self, client, warned, sessions):
+        """#328: signing out deletes the token, and with it the only record
+        that anybody had been."""
+        login = await client.post("/auth/login", json={"email": "back@example.com", "password": PASSWORD})
+        out = await client.post("/auth/logout", json={"everywhere": True}, headers=headers(login.json()))
+        assert out.status_code == 204
+        await self._survives(sessions)
+
+    async def test_a_sign_in_that_is_never_used_counts(self, client, warned, sessions):
+        await client.post("/auth/login", json={"email": "back@example.com", "password": PASSWORD})
+        async with sessions() as db:
+            await db.execute(delete(AuthToken))
+            await db.commit()
+        await self._survives(sessions)
+
+    async def test_opening_the_app_on_an_old_session_and_signing_out_counts(self, client, warned, sessions):
+        assert (await client.post("/auth/logout", headers=headers(warned))).status_code == 204
+        await self._survives(sessions)
+
+    async def test_a_reset_password_counts(self, client, warned, outbox, sessions):
+        await client.post("/auth/password-reset", json={"email": "back@example.com"})
+        body = next(m["body"] for m in outbox if m["purpose"] == "password_reset")
+        code = next(line.strip() for line in body.splitlines() if line.strip().count("-") == 2)
+        done = await client.post("/auth/password/reset-confirm", json={"code": code, "new_password": "another-one-1"})
+        assert done.status_code == 200, done.text
+        async with sessions() as db:
+            await db.execute(delete(AuthToken))
+            await db.commit()
+        await self._survives(sessions)
+
+    async def test_coming_back_while_the_warnings_are_going_out(self, client, warned, outbox, sessions, monkeypatch):
+        """#328: who to delete is decided before the warnings are sent, and
+        that can take a while. It is asked again right before each delete."""
+        await rewind(sessions, 5)
+        await register(client, email="idle@example.com")
+        async with sessions() as db:
+            idle = (await db.execute(select(User).where(User.email == "idle@example.com"))).scalar_one()
+            idle.created_at -= timedelta(days=31)
+            (await db.get(Household, idle.household_id)).created_at -= timedelta(days=31)
+            await db.execute(delete(AuthToken).where(AuthToken.user_id == idle.id))
+            await db.commit()
+        assert sorted(n.kind for n in await run(sessions, dry_run=True)) == [reaping.REAP, reaping.WARNING]
+        send = reaping.send_email
+
+        async def meanwhile(*args, **kwargs):
+            await send(*args, **kwargs)
+            login = await client.post("/auth/login", json={"email": "back@example.com", "password": PASSWORD})
+            assert login.status_code == 200
+            await client.post("/auth/logout", headers=headers(login.json()))
+
+        monkeypatch.setattr("app.services.reaping.send_email", meanwhile)
+        assert [n.kind for n in await run(sessions)] == [reaping.WARNING]
+        assert await households(sessions) == 2
+
     async def test_a_reset_code_somebody_else_asked_for_keeps_nothing_alive(self, client, outbox, sessions):
         """Anybody can have a reset code sent to an address. Only a credential
         being made or used counts as coming back."""

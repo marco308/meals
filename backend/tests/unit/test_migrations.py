@@ -164,3 +164,63 @@ def test_the_repair_keeps_every_invite_and_stops_deleting_them(tmp_path):
 
         db.execute("DELETE FROM users WHERE id = ?", (LEAD,))
         assert db.execute(invites).fetchall() == [("hash", None, PARTNER)]
+
+
+def test_a_second_active_list_is_folded_into_the_one_being_used(tmp_path):
+    """e5b90c3f7a16 on a household that already has two active lists: the older
+    is the one the app shows, and nothing on the other may be lost to the index."""
+    neighbour = "2" * 32
+    used, hidden, empty, archived, theirs = ("a1" * 16, "a2" * 16, "a3" * 16, "a4" * 16, "a5" * 16)
+    path = tmp_path / "meals.db"
+    _alembic(path, "upgrade", _scripts().get_revision("e5b90c3f7a16").down_revision)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany(
+            "INSERT INTO households (id, name, created_at) VALUES (?, 'Home', '2026-09-01 10:00:00')",
+            [(HOUSEHOLD,), (neighbour,)],
+        )
+        db.executemany(
+            "INSERT INTO shopping_lists (id, household_id, status, created_at) VALUES (?, ?, ?, ?)",
+            [
+                (hidden, HOUSEHOLD, "active", "2026-09-02 10:00:01"),
+                (used, HOUSEHOLD, "active", "2026-09-02 10:00:00"),
+                (empty, HOUSEHOLD, "active", "2026-09-03 10:00:00"),
+                (archived, HOUSEHOLD, "archived", "2026-08-01 10:00:00"),
+                (theirs, neighbour, "active", "2026-09-04 10:00:00"),
+            ],
+        )
+        db.execute(
+            "INSERT INTO ingredients (id, household_id, name, aisle, is_staple, value_tier, created_at) "
+            "VALUES (?, ?, 'milk', 'x', 0, 'any', '2026-09-01 10:00:00')",
+            ("b1" * 16, HOUSEHOLD),
+        )
+        # Milk on both, which stays two lines: each id may be in a phone's queue.
+        lines = {"c1" * 16: used, "c2" * 16: hidden, "c3" * 16: archived}
+        db.executemany(
+            "INSERT INTO list_items (id, list_id, ingredient_id, checked, excluded, staple_needed, created_at, "
+            "updated_at) VALUES (?, ?, ?, 0, 0, 0, '2026-09-02 11:00:00', '2026-09-02 11:00:00')",
+            [(line, on, "b1" * 16) for line, on in lines.items()],
+        )
+        db.executemany(
+            "INSERT INTO list_item_sources (id, item_id, ad_hoc, client_key, created_at) "
+            "VALUES (?, ?, 1, ?, '2026-09-02 11:00:00')",
+            [(line.replace("c", "d"), line, line) for line in lines],
+        )
+
+    _alembic(path, "upgrade", "head")
+
+    with closing(sqlite3.connect(path)) as db:
+        assert dict(db.execute("SELECT id, status FROM shopping_lists")) == {
+            used: "active",
+            archived: "archived",
+            theirs: "active",
+        }
+        assert dict(db.execute("SELECT id, list_id FROM list_items")) == {
+            "c1" * 16: used,
+            "c2" * 16: used,
+            "c3" * 16: archived,
+        }
+        assert db.execute("SELECT count(*) FROM list_item_sources").fetchone() == (3,)
+        another = "INSERT INTO shopping_lists (id, household_id, status, created_at) VALUES (?, ?, ?, '2026-09-05')"
+        db.execute(another, ("e1" * 16, HOUSEHOLD, "archived"))
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(another, ("e2" * 16, HOUSEHOLD, "active"))

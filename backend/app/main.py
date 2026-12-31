@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from app import client_gate, limits, mcp_mount, metrics, observability
 from app.body_limit import BodyLimitMiddleware
 from app.config import get_settings
+from app.deps import refuse_nul
 from app.observability import log_event
 from app.routers import assistant as assistant_router
 from app.routers import (
@@ -79,6 +80,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     lifespan=lifespan,
+    dependencies=[Depends(refuse_nul)],
     title="Meals API",
     version="1.18.0",
     description=(

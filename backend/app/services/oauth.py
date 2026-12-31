@@ -301,7 +301,14 @@ def _decode_registration(client_id: str) -> Client:
         raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
         payload = json.loads(raw.decode("utf-8"))
         name, uris = _validated_metadata({"client_name": payload.get("n"), "redirect_uris": payload.get("r")})
-    except (binascii.Error, UnicodeDecodeError, ValueError, AttributeError, RegistrationRefused) as exc:
+    except (
+        binascii.Error,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+        AttributeError,
+        RegistrationRefused,
+    ) as exc:
         raise rejected from exc
     # The host it sends people back to is the only honest name to fall back on.
     return Client(client_id, name or (urlsplit(uris[0]).hostname or "an app"), uris, verified_host=None)
@@ -381,7 +388,7 @@ def _parse_document(url: str, host: str, body: bytes) -> Client:
 
     try:
         document = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise rejected("is not JSON", "document_unreadable") from exc
     if not isinstance(document, dict):
         raise rejected("is not a JSON object", "document_unreadable")

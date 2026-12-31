@@ -119,6 +119,10 @@ instrumentation a new feature usually needs.
   spent by `_claim_invite`, one conditional `UPDATE … WHERE accepted_at IS NULL`
   in the same transaction as the account or move it pays for. Never a read
   followed by a write, which lets every request that read it first through.
+  Anything that adds or removes a member, or acts on a count of them, first
+  takes `accounts.lock_households` (or `lock_membership`, #325), before its
+  first write and after any bcrypt: without it somebody can join between "is
+  anybody left?" and the delete, and be deleted too.
 - **Account lifecycle** (Q20, `services/accounts.py`). Deleting the last member
   of a household deletes the household's data; deleting anyone else deletes only
   them. The order of deletes is load-bearing — `household_id` columns carry no
@@ -154,7 +158,10 @@ instrumentation a new feature usually needs.
   `REAP_ABANDONED_AFTER_DAYS` is set, only a one-member household with nothing
   anybody made in it and no money ever involved, only after a warning email
   that actually went (marked once, never on a relay failure), and a sign-in
-  clears it. Keep the emptiness test stricter than `household_has_content`: an
+  clears it: every session is made by `routers/auth.open_session`, which calls
+  `accounts.came_back`, and so does any request with a token somebody still
+  had, because signing out deletes the token that would have shown it (#328).
+  Each deletion re-checks everything under the household's lock. Keep the emptiness test stricter than `household_has_content`: an
   empty active list is made by merely opening the app.
 - **OAuth for `/mcp` is the API's, and off by default** (Q27, #8,
   `routers/oauth.py` over `services/oauth.py`). `OAUTH_ENABLED` makes the API
@@ -230,6 +237,16 @@ instrumentation a new feature usually needs.
   (`plan_meal_id` is `SET NULL` and `meal_name` is kept): a NULL
   `plan_meal_id` no longer means ad hoc, and `ad_hoc` is what says so. Never
   mutate `ListItem.quantity` — it's a derived property.
+- **Two requests at once are settled by the database, not by a read** (#324).
+  A household has one active list because `uq_shopping_lists_one_active` says
+  so; a check-then-insert goes through `database.insert_if_absent` (`ON
+  CONFLICT DO NOTHING`, then read the row back), not a caught `IntegrityError`
+  in a savepoint, which pysqlite commits early; a count or a flag moves by one
+  conditional `UPDATE` (`freezer.take_portions`, `plans._set_cooked_at`,
+  `shopping.archive_and_replace`), and only the request whose update changed a
+  row does what follows from it. `tests/integration/test_races.py` holds
+  requests at the worst moment, and runs against Postgres with
+  `RACES_DATABASE_URL`.
 - **Unit convention (Q2, amended by Q28), enforced in `services/units.py`.**
   Everything is stored metric (canonicalised to g/ml) or as a count of a
   singularised natural unit ("tin", "clove"). Spoons are accepted and stored as
@@ -244,7 +261,11 @@ instrumentation a new feature usually needs.
   density table keeps a line per dimension, by design. `units.py` is also the one list of unit words
   (`NATURAL_UNITS`, `CONTAINER_UNITS`, `UNIT_SYNONYMS`): the line parser
   (`services/ingredient_lines.py`) builds its regexes from them, so a new unit
-  is one entry there, never a second list.
+  is one entry there, never a second list. The quick-add boxes parse on the
+  client, so each has a copy: `MealsUnits.known` in the iPhone app's
+  `Quantity.swift` and `UNIT_WORDS` in `web/js/units.js`.
+  `test_ios_quick_add.py` and `test_web_client.py` fail until both have the
+  new word too.
 - **Parse once, reuse forever** (Q3). `source_url` is unique per household and
   is the cache key: re-posting a known URL returns the stored recipe with 200,
   never a duplicate, and never clobbers a recipe with `edited=True`. Ingestion
@@ -266,16 +287,23 @@ instrumentation a new feature usually needs.
   charged.
 - **Offline sync contract** (Q11). Clients may supply the `id` on ad-hoc adds;
   `ListItemSource.client_key` makes a replayed POST a no-op (returns 200, not
-  201), and item ids are honoured unless already taken. iOS
+  201) on whichever of the household's lists the line is now, archived ones
+  included, and item ids are honoured unless already taken. iOS
   `ShoppingListStore` renders *server truth + queued `PendingOp`s*, persists
   both to disk, and replays ops in order — changes there must preserve
-  idempotency and id-remapping. Only a refusal the API itself wrote drops an
-  op (400/403/404/409/410/422 *with* a `{"detail": …}` body, see
+  idempotency and id-remapping. Deleting an add the server hasn't answered for
+  replaces it with a delete for the add's *own* id, never for a line it merged
+  into, which is somebody else's (#350); a 404 to a delete is success. Only a
+  refusal the API itself wrote drops an op (400/403/404/409/410/422 *with* a `{"detail": …}` body, see
   `APIError.refusal`), and the list shows its sentence; a 5xx, 408, 429, a
   proxy's page or an unreadable reply keeps the op and retries with backoff,
   and a 401 signs out and keeps it. The cache and queue are stamped with their
   owner (server origin, user, household) and follow `Session.onAccountChange`,
   which fires synchronously: another owner's queue is held back, never sent.
+  A cancelled request is a `CancellationError` (shown nowhere, op kept), and
+  `.unreachable` (DNS, TLS, refused, timed out) falls back to saved copies as
+  `.offline` does. No store exists until the keychain has answered
+  (`AppLaunch`): a phone not yet unlocked is not signed out.
   The token itself is bound to the server that issued it.
 - **Aisle order** (`services/aisles.py`) is the default shopping-list sort
   order and its emoji vocabulary is published in the skill. Keep the two in
@@ -293,7 +321,8 @@ instrumentation a new feature usually needs.
   a meal never empties a freezer. Every `POST /freezer` is a new batch, never a
   merge (two batches a month apart are two things to eat oldest-first); taking
   the last portion deletes the row, so the table is what is in the freezer and
-  nothing else. It touches neither the plan nor the shopping list: eating from
+  nothing else. A client changes a count with `/take` and `/add`, which are
+  relative; a PATCH of `portions` is a recount and overwrites. It touches neither the plan nor the shopping list: eating from
   the freezer is not a cooking.
   A meal can still be *made of* freezer portions (Q30, `meal_freezer_items`):
   the line copies the batch's label, its link is `SET NULL` when the batch is
@@ -517,6 +546,9 @@ instrumentation a new feature usually needs.
   applied (`_claim_event_time`, the `_claim_invite` shape), because SQLite takes
   no lock on a read. It is staged with the change it guards, so a refused grant
   rolls it back.
+  And **an event makes one commit** (#331): `grant` and `expire` are called
+  with `commit=False`, so the change and its ledger row land together. The
+  operator's CLI uses their default, which commits.
 - **A demo server deletes every household on it** (`services/demo.py`,
   `routers/demo.py`, `python -m app.demo`). `DEMO_MODE` is off everywhere but
   the public demo (`demo-meals.marcuslab.uk`): there, "Try the demo" in the web
@@ -564,7 +596,16 @@ it boring to operate:
   interpolated is escaped unless it is itself a template). Never build DOM
   strings outside it.
 - Dialog code must not depend on the `close` *event* — some embedded browsers
-  never deliver it; `openDialog` patches `close()` to also remove the element.
+  never deliver it; `openDialog` patches `close()` to also remove the element
+  and to run `onClose`, which is where a promise waiting on a dialog settles.
+- **Failure and lateness are handled in `js/dom.js`, once.** A page renderer is
+  wrapped in `page()`, which gives every load an element of its own (so a late
+  answer can't draw over the page you moved to; `root.isConnected` asks whether
+  you are still there) and shows a retry when a load fails. A button or form
+  that calls the API goes through `action()` or `onSubmit()`, which hold it
+  down and show the error. A search box over a list is a `searchPicker()`.
+- `js/units.js` is the list of unit words the quick-add box knows, a copy of
+  `services/units.py` that `test_web_client.py` keeps in step.
 - **"New plan" wraps up the plan it replaces, first.** The API allows more
   than one active plan and every one of them feeds the shopping list, so a new
   plan that left the old one open would count each carried-over meal twice.
@@ -728,6 +769,11 @@ against the pages router, so a new page fails until it is linked. iOS links
 price on it, and the listing rests on 3.1.3(f). Because there is no iOS job in
 CI, that absence is asserted from `tests/unit/test_app_store_metadata.py`
 alongside the metadata lint.
+
+**No text holding a NUL gets past the edge** (#332): `deps.refuse_nul` is a
+dependency of the whole app, because a Postgres text column can't store one and
+a 500 in the offline queue is retried for ever. A schema doesn't have to think
+about it; a route that parses its own body does.
 
 ## Testing
 

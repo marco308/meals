@@ -133,6 +133,20 @@ class TestEatingFromIt:
         assert response.json()["portions"] == 0
         assert (await freezer(auth_client))["items"] == []
 
+    async def test_putting_more_in_adds_to_what_is_there(self, auth_client):
+        batch = (await auth_client.post("/freezer", json={"label": "chilli", "portions": 2})).json()
+        path = f"/freezer/{batch['id']}/add"
+        assert (await auth_client.post(path, json={})).json()["portions"] == 3
+        assert (await auth_client.post(path, json={"portions": 4})).json()["portions"] == 7
+
+        refused = await auth_client.post(path, json={"portions": 494})
+        assert refused.status_code == 409
+        assert "at most 500" in refused.json()["detail"] and "POST /freezer" in refused.json()["detail"]
+        assert (await auth_client.get("/freezer")).json()["total_portions"] == 7
+
+        await auth_client.delete(f"/freezer/{batch['id']}")
+        assert (await auth_client.post(path, json={})).status_code == 404
+
     async def test_a_recount_and_a_rename(self, auth_client):
         item = await freeze(auth_client, label="Chilli", portions=4, note="spicy")
         response = await auth_client.patch(

@@ -9,7 +9,13 @@ final class MemoryCredentials: CredentialStore, @unchecked Sendable {
         self.stored = stored
     }
 
-    func load() -> StoredCredential? { stored }
+    /// The keychain of a phone that hasn't been unlocked yet.
+    var locked = false
+
+    func load() -> CredentialLookup {
+        if locked { return .unavailable }
+        return stored.map { .found($0) } ?? .missing
+    }
     func save(_ credential: Credential) { stored = .current(credential) }
     func delete() { stored = nil }
 }

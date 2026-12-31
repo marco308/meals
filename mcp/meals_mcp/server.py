@@ -185,35 +185,145 @@ def _fmt_recipe_summary(recipe: dict) -> str:
     return f"{recipe['title']}{times}{servings}{_fmt_cooked(recipe)} [id: {recipe['id']}]"
 
 
+# ------------------------------------------------------- names into records
+#
+# Every tool that takes a name goes through here (#320). The rule: an id wins,
+# then an exact name (case and spacing aside), then part of a name if only one
+# thing has it. A blank name and an ambiguous one are refused before anything
+# is written, because acting on the first match deleted the wrong meal and
+# said nothing. The API returns these lists whole, so one match is one match.
+
+
+def _fold(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def _matching(
+    query: str,
+    records: list[dict],
+    what: str,
+    *,
+    name: Callable[[dict], str],
+    ids: Callable[[dict], list[str | None]],
+    missing: str,
+    partial: bool,
+) -> list[dict]:
+    wanted = _fold(query)
+    if not wanted:
+        raise ApiError(f"Say which {what}: the name was blank, so nothing was changed.")
+    matches = [r for r in records if wanted in ids(r)]
+    matches = matches or [r for r in records if _fold(name(r)) == wanted]
+    if partial:
+        matches = matches or [r for r in records if wanted in _fold(name(r))]
+    if not matches:
+        raise ApiError(missing)
+    return matches
+
+
+def _ambiguous(query: str, matches: list[dict], what: str, describe: Callable[[dict], str], pass_next: str) -> ApiError:
+    options = "; ".join(describe(r) for r in matches)
+    return ApiError(
+        f"'{query}' matches more than one {what}: {options}. Nothing was changed. "
+        f"Call again with {pass_next}, and ask the user which if it isn't clear."
+    )
+
+
+def _own_id(record: dict) -> list[str | None]:
+    return [record.get("id")]
+
+
+def _pick(
+    query: str,
+    records: list[dict],
+    what: str,
+    *,
+    name: Callable[[dict], str],
+    describe: Callable[[dict], str],
+    missing: str,
+    ids: Callable[[dict], list[str | None]] = _own_id,
+    partial: bool = True,
+) -> dict:
+    """The one record `query` means, or an ApiError saying what to pass instead."""
+    matches = _matching(query, records, what, name=name, ids=ids, missing=missing, partial=partial)
+    if len(matches) > 1:
+        shared = len({_fold(name(r)) for r in matches}) < len(matches)
+        pass_next = "the id of the one you mean (some share a name)" if shared else "the full name of the one you mean"
+        raise _ambiguous(query, matches, what, describe, pass_next)
+    return matches[0]
+
+
+def _pick_all_named(
+    query: str,
+    records: list[dict],
+    what: str,
+    *,
+    name: Callable[[dict], str],
+    describe: Callable[[dict], str],
+    missing: str,
+    ids: Callable[[dict], list[str | None]] = _own_id,
+) -> list[dict]:
+    """Every record of the one name `query` means, in the order given: two
+    batches of chilli are one food, chicken stock and chicken curry are not."""
+    matches = _matching(query, records, what, name=name, ids=ids, missing=missing, partial=True)
+    if len({_fold(name(r)) for r in matches}) > 1:
+        raise _ambiguous(query, matches, what, describe, "the full name of the one you mean")
+    return matches
+
+
+def _fmt_meal_option(meal: dict) -> str:
+    """A candidate, with what is in it: that tells two "Chilli"s apart."""
+    parts = [r["title"] for r in meal["recipes"]] + [line["name"] for line in meal["loose_ingredients"]]
+    contents = f": {', '.join(parts)}" if parts else ""
+    return f"{meal['name']} ({_slots_label(meal)}{_fmt_cooked(meal)}){contents} [id: {meal['id']}]"
+
+
 async def _find_meal(name: str) -> dict:
-    """Resolve a meal by name across the whole library — a meal worth editing
-    isn't necessarily on the current plan."""
+    """Resolve a meal by name or id across the whole library: a meal worth
+    editing isn't necessarily on the current plan."""
     meals = await _call("GET", "/meals")
-    wanted = name.lower().strip()
-    exact = [m for m in meals if m["name"].lower() == wanted]
-    partial = [m for m in meals if wanted in m["name"].lower()]
-    match = exact or partial
-    if not match:
-        known = ", ".join(m["name"] for m in meals) or "(no meals yet)"
-        raise ApiError(f"No meal matching '{name}'. Meals: {known}")
-    return match[0]
+    known = ", ".join(m["name"] for m in meals) or "(no meals yet)"
+    return _pick(
+        name,
+        meals,
+        "meal",
+        name=lambda m: m["name"],
+        describe=_fmt_meal_option,
+        missing=f"No meal matching '{name}'. Meals: {known}",
+    )
 
 
 async def _resolve_recipes(terms: list[str]) -> list[dict]:
     """Accept recipe ids or titles — an assistant saying 'add garlic bread'
     shouldn't have to look the id up first."""
+    if not terms:
+        return []
     library = await _call("GET", "/recipes")
-    resolved = []
-    for term in terms:
-        wanted = term.lower().strip()
-        match = [r for r in library if r["id"] == term]
-        match = match or [r for r in library if r["title"].lower() == wanted]
-        match = match or [r for r in library if wanted in r["title"].lower()]
-        if not match:
-            known = ", ".join(r["title"] for r in library) or "(library is empty)"
-            raise ApiError(f"No recipe matching '{term}'. Library: {known}")
-        resolved.append(match[0])
-    return resolved
+    known = ", ".join(r["title"] for r in library) or "(library is empty)"
+    return [
+        _pick(
+            term,
+            library,
+            "recipe",
+            name=lambda r: r["title"],
+            describe=_fmt_recipe_summary,
+            missing=f"No recipe matching '{term}'. Library: {known}",
+        )
+        for term in terms
+    ]
+
+
+def _recipe_in_meal(term: str, recipes: list[dict], meal: dict, otherwise: str) -> dict:
+    """A recipe named among the ones a meal has, not the whole library: "the
+    curry" in a meal with one curry is that one, however many exist."""
+    known = ", ".join(r["title"] for r in recipes) or "(no recipes)"
+    return _pick(
+        term,
+        recipes,
+        f"recipe in '{meal['name']}'",
+        name=lambda r: r["title"],
+        describe=lambda r: f"{r['title']} [id: {r['id']}]",
+        missing=f"'{term}' isn't in '{meal['name']}', so nothing was changed. Recipes in it: {known}.{otherwise}",
+    )
 
 
 # ---------------------------------------------------------------- recipes
@@ -468,8 +578,9 @@ async def list_recipes(
 
 @mcp.tool()
 async def delete_recipe(title: str) -> str:
-    """Delete a recipe from the library by title (a bad parse, a duplicate,
-    something nobody liked). Refused while a meal still uses the recipe —
+    """Delete a recipe from the library by title or id (a bad parse, a
+    duplicate, something nobody liked). A title that fits several recipes is
+    refused with their ids. Refused while a meal still uses the recipe —
     detach it with update_meal(remove_recipes=[...]) first. To fix a bad parse,
     use update_recipe instead: deleting loses the recipe's cooked history."""
     try:
@@ -485,21 +596,23 @@ async def delete_recipe(title: str) -> str:
 
 async def _resolve_freezer(asked: dict[str, int]) -> list[dict]:
     """{"mango chicken": 2} → [{"freezer_item_id": …, "portions": 2}], matching a
-    batch id, then an exact label, then a single partial one. Portions come
-    from the oldest batch of that name first and spill into the next, the way
-    take_from_freezer eats them, and asking for more than is there is refused."""
+    batch id or a name. Portions come from the oldest batch of that name first
+    and spill into the next, the way take_from_freezer eats them, and asking
+    for more than is there is refused."""
     if not asked:
         return []
     stock = (await _call("GET", "/freezer"))["items"]
+    labels = ", ".join(sorted({item["label"] for item in stock})) or "(the freezer is empty)"
     lines = []
     for key, portions in asked.items():
-        wanted = key.lower().strip()
-        matches = [item for item in stock if item["id"] == wanted]
-        matches = matches or [item for item in stock if item["label"].lower() == wanted]
-        matches = matches or [item for item in stock if wanted in item["label"].lower()]
-        if not matches or len({item["label"] for item in matches}) > 1:
-            labels = ", ".join(sorted({item["label"] for item in stock})) or "(the freezer is empty)"
-            raise ApiError(f"No single freezer batch matches '{key}'. In there: {labels}")
+        matches = _pick_all_named(
+            key,
+            stock,
+            "food in the freezer",
+            name=lambda item: item["label"],
+            describe=_fmt_batch,
+            missing=f"No single freezer batch matches '{key}'. In there: {labels}",
+        )
         held = sum(item["portions"] for item in matches)
         if portions > held:
             raise ApiError(
@@ -561,13 +674,21 @@ async def create_meal(
     that serves 4 is ×1.5 — which is usually how people ask ('enough for six').
     It needs the recipe to say how many it serves; use recipe_scales for one
     that doesn't. Give a recipe one or the other, not both."""
-    scales = recipe_scales or {}
-    servings = recipe_servings or {}
+    scales = {_fold(rid): scale for rid, scale in (recipe_scales or {}).items()}
+    servings = {_fold(rid): count for rid, count in (recipe_servings or {}).items()}
+    chosen = {_fold(rid) for rid in (recipe_ids or [])}
+    strays = [rid for rid in [*(recipe_scales or {}), *(recipe_servings or {})] if _fold(rid) not in chosen]
+    if strays:
+        return (
+            f"Nothing was created: recipe_scales and recipe_servings are keyed by an id that is also in "
+            f"recipe_ids, and {', '.join(repr(rid) for rid in strays)} is not."
+        )
 
     def _amount(rid: str) -> dict:
-        if rid in servings:
-            return {"recipe_id": rid, "servings": servings[rid]}
-        return {"recipe_id": rid, "scale": scales.get(rid, 1.0)}
+        key = _fold(rid)
+        if key in servings:
+            return {"recipe_id": rid, "servings": servings[key]}
+        return {"recipe_id": rid, "scale": scales.get(key, 1.0)}
 
     payload = {
         "name": name,
@@ -605,9 +726,11 @@ async def update_meal(
     'nobody eats the peas'), or scale a recipe for batch cooking.
     add_from_freezer {"mango chicken": 2} makes part of it portions from the
     freezer (nothing to buy); remove_from_freezer takes a batch back out of
-    the meal by name. Recipes can
-    be named or given by id. If the meal is on the active plan the shopping
-    list follows the change — added ingredients appear, removed ones come off.
+    the meal by name. The meal and its recipes can be named or given by id; a
+    name that fits several, or something to remove or scale that isn't in the
+    meal, is refused and nothing changes. If the meal is on the active plan the
+    shopping list follows the change: added ingredients appear, removed ones
+    come off.
 
     scale_recipes maps a recipe name or id to a multiplier: {"cottage pie": 2}
     doubles that recipe's quantities on the list without touching the recipe or
@@ -637,21 +760,29 @@ async def update_meal(
             scales = {r["id"]: r.get("scale", 1.0) for r in meal["recipes"]}
             portions: dict[str, int] = {}
             recipe_ids = [r["id"] for r in meal["recipes"]]
+            added_recipes = []
             for recipe in await _resolve_recipes(add_recipes or []):
                 if recipe["id"] not in recipe_ids:
+                    added_recipes.append(recipe)
                     recipe_ids.append(recipe["id"])
                     scales.setdefault(recipe["id"], 1.0)
-            for recipe in await _resolve_recipes(remove_recipes or []):
+            for term in remove_recipes or []:
+                recipe = _recipe_in_meal(term, meal["recipes"], meal, "")
                 if recipe["id"] in recipe_ids:
                     recipe_ids.remove(recipe["id"])
+            # Keyed by the id each name resolved to, so a part of a title
+            # scales the recipe it found rather than being dropped.
+            present = [r for r in [*meal["recipes"], *added_recipes] if r["id"] in recipe_ids]
             for asked, into in ((scale_recipes, scales), (recipe_servings, portions)):
-                wanted = {key.lower().strip(): value for key, value in (asked or {}).items()}
-                for recipe in await _resolve_recipes(list(asked or {})):
-                    requested = wanted.get(recipe["title"].lower(), wanted.get(recipe["id"].lower()))
-                    if requested is None:
-                        continue
-                    if recipe["id"] not in recipe_ids:
-                        return f"'{recipe['title']}' isn't in '{meal['name']}' — add it first, then scale it."
+                named: dict[str, str] = {}
+                for term, requested in (asked or {}).items():
+                    recipe = _recipe_in_meal(term, present, meal, " Add it with add_recipes to scale it.")
+                    if recipe["id"] in named:
+                        raise ApiError(
+                            f"'{named[recipe['id']]}' and '{term}' are both '{recipe['title']}'. "
+                            "Nothing was changed. Give it one number."
+                        )
+                    named[recipe["id"]] = term
                     into[recipe["id"]] = requested
             # Portions win where both were asked for, and the API refuses to
             # take the two of them for the same recipe anyway.
@@ -664,17 +795,46 @@ async def update_meal(
 
         if add_loose_ingredients or remove_loose_ingredients:
             # PATCH replaces the whole list, so rebuild it from what's there.
+            sides = meal["loose_ingredients"]
+            known = ", ".join(line["name"] for line in sides) or "(none)"
+            dropped = {
+                _fold(line["name"])
+                for name in (remove_loose_ingredients or [])
+                for line in _pick_all_named(
+                    name,
+                    sides,
+                    f"loose ingredient in '{meal['name']}'",
+                    name=lambda line: line["name"],
+                    describe=lambda line: line["name"],
+                    missing=f"No loose ingredient '{name}' in '{meal['name']}', so nothing was changed. "
+                    f"Loose ingredients in it: {known}",
+                )
+            }
             lines = [
                 {"name": line["name"], "quantity": line.get("quantity"), "unit": line.get("unit")}
-                for line in meal["loose_ingredients"]
+                for line in sides
+                if _fold(line["name"]) not in dropped
             ]
-            dropped = {name.lower().strip() for name in (remove_loose_ingredients or [])}
-            lines = [line for line in lines if line["name"].lower() not in dropped]
             lines.extend(add_loose_ingredients or [])
             payload["loose_ingredients"] = lines
 
         if add_from_freezer or remove_from_freezer:
-            dropped = {name.lower().strip() for name in (remove_from_freezer or [])}
+            batches = meal.get("from_freezer") or []
+            known = ", ".join(line["label"] for line in batches) or "(none)"
+            leaving = [
+                line
+                for name in (remove_from_freezer or [])
+                for line in _pick_all_named(
+                    name,
+                    batches,
+                    f"freezer batch in '{meal['name']}'",
+                    name=lambda line: line["label"],
+                    ids=lambda line: [line.get("freezer_item_id")],
+                    describe=lambda line: line["label"],
+                    missing=f"No freezer batch '{name}' in '{meal['name']}', so nothing was changed. "
+                    f"Freezer batches in it: {known}",
+                )
+            ]
             added = await _resolve_freezer(add_from_freezer or {})
             ids = {line["freezer_item_id"] for line in added}
             # A line whose batch was eaten up has no id left, so it is kept by
@@ -683,8 +843,8 @@ async def update_meal(
                 {"freezer_item_id": line["freezer_item_id"], "portions": line["portions"]}
                 if line.get("freezer_item_id")
                 else {"label": line["label"], "portions": line["portions"]}
-                for line in meal.get("from_freezer") or []
-                if line["label"].lower() not in dropped and line.get("freezer_item_id") not in ids
+                for line in batches
+                if line not in leaving and line.get("freezer_item_id") not in ids
             ]
             payload["from_freezer"] = kept + added
 
@@ -709,7 +869,8 @@ async def update_meal(
 
 @mcp.tool()
 async def delete_meal(meal_name: str) -> str:
-    """Delete a meal from the library entirely. It comes off any active plan
+    """Delete a meal from the library entirely, by name or id. A name that fits
+    several meals is refused with their ids. It comes off any active plan
     first and its shopping-list contributions are removed. The cooked history
     is kept — 'how often did we make this' survives the delete."""
     try:
@@ -783,36 +944,49 @@ async def add_meal_to_plan(meal_id: str) -> str:
     return "Added. The shopping list has been updated."
 
 
+async def _find_plan_entry(meal_name: str) -> tuple[dict, dict]:
+    """The current plan and the entry for one meal on it. Whole names only
+    (or a meal id): these tools never guessed from part of one."""
+    plan = await _call("GET", "/plans/current")
+    known = ", ".join(e["meal"]["name"] for e in plan["meals"]) or "(plan is empty)"
+    entry = _pick(
+        meal_name,
+        plan["meals"],
+        "meal in the current plan",
+        name=lambda e: e["meal"]["name"],
+        ids=lambda e: [e["id"], e["meal"].get("id")],
+        describe=lambda e: (
+            f"{e['meal']['name']} ({_slots_label(e['meal'])}{', marked cooked' if e.get('cooked_at') else ''}) "
+            f"[id: {e['meal'].get('id') or e['id']}]"
+        ),
+        missing=f"No meal called '{meal_name}' in the current plan. Meals in plan: {known}",
+        partial=False,
+    )
+    return plan, entry
+
+
 @mcp.tool()
 async def remove_meal_from_plan(meal_name: str) -> str:
     """Remove a meal option from the current plan by name ('scratch the
     burgers'). Its shopping-list contributions are decremented; ad-hoc items
     are untouched."""
     try:
-        plan = await _call("GET", "/plans/current")
-        matches = [e for e in plan["meals"] if e["meal"]["name"].lower() == meal_name.lower().strip()]
-        if not matches:
-            names = ", ".join(e["meal"]["name"] for e in plan["meals"]) or "(plan is empty)"
-            return f"No meal called '{meal_name}' in the current plan. Meals in plan: {names}"
-        await _call("DELETE", f"/plans/{plan['id']}/meals/{matches[0]['id']}")
+        plan, entry = await _find_plan_entry(meal_name)
+        await _call("DELETE", f"/plans/{plan['id']}/meals/{entry['id']}")
     except ApiError as exc:
         return str(exc)
-    return f"Removed '{matches[0]['meal']['name']}' from the plan and updated the shopping list."
+    return f"Removed '{entry['meal']['name']}' from the plan and updated the shopping list."
 
 
 @mcp.tool()
 async def mark_meal_cooked(meal_name: str) -> str:
     """Mark a meal in the current plan as cooked."""
     try:
-        plan = await _call("GET", "/plans/current")
-        matches = [e for e in plan["meals"] if e["meal"]["name"].lower() == meal_name.lower().strip()]
-        if not matches:
-            names = ", ".join(e["meal"]["name"] for e in plan["meals"]) or "(plan is empty)"
-            return f"No meal called '{meal_name}' in the current plan. Meals in plan: {names}"
-        await _call("POST", f"/plans/{plan['id']}/meals/{matches[0]['id']}/cooked")
+        plan, entry = await _find_plan_entry(meal_name)
+        await _call("POST", f"/plans/{plan['id']}/meals/{entry['id']}/cooked")
     except ApiError as exc:
         return str(exc)
-    return f"Marked '{matches[0]['meal']['name']}' as cooked."
+    return f"Marked '{entry['meal']['name']}' as cooked."
 
 
 @mcp.tool()
@@ -825,15 +999,11 @@ async def undo_meal_cooked(meal_name: str) -> str:
     than logging a correction. Only the cooking on this plan is affected; the
     same meal cooked another week keeps its count."""
     try:
-        plan = await _call("GET", "/plans/current")
-        matches = [e for e in plan["meals"] if e["meal"]["name"].lower() == meal_name.lower().strip()]
-        if not matches:
-            names = ", ".join(e["meal"]["name"] for e in plan["meals"]) or "(plan is empty)"
-            return f"No meal called '{meal_name}' in the current plan. Meals in plan: {names}"
-        await _call("DELETE", f"/plans/{plan['id']}/meals/{matches[0]['id']}/cooked")
+        plan, entry = await _find_plan_entry(meal_name)
+        await _call("DELETE", f"/plans/{plan['id']}/meals/{entry['id']}/cooked")
     except ApiError as exc:
         return str(exc)
-    return f"'{matches[0]['meal']['name']}' is no longer marked cooked, and its count is back down."
+    return f"'{entry['meal']['name']}' is no longer marked cooked, and its count is back down."
 
 
 # ---------------------------------------------------------------- freezer
@@ -848,25 +1018,34 @@ def _fmt_batch(item: dict) -> str:
 
 
 async def _resolve_freezer_subject(name: str) -> tuple[dict[str, str], str]:
-    """Meals first, then recipes; an exact name beats a partial one, and a
-    partial match only counts when it is the only one. Anything else is free
-    text — which is the right answer for food that never came through the plan,
-    so no error here, just the payload and a word for the reply."""
-    wanted = name.lower().strip()
-    meals = await _call("GET", "/meals")
-    recipes = await _call("GET", "/recipes")
-    exact_meal = [m for m in meals if m["name"].lower() == wanted]
-    if exact_meal:
-        return {"meal_id": exact_meal[0]["id"]}, f"linked to the meal '{exact_meal[0]['name']}'"
-    exact_recipe = [r for r in recipes if r["title"].lower() == wanted]
-    if exact_recipe:
-        return {"recipe_id": exact_recipe[0]["id"]}, f"linked to the recipe '{exact_recipe[0]['title']}'"
-    partial_meals = [m for m in meals if wanted in m["name"].lower()]
-    partial_recipes = [r for r in recipes if wanted in r["title"].lower()]
-    if len(partial_meals) + len(partial_recipes) == 1:
-        if partial_meals:
-            return {"meal_id": partial_meals[0]["id"]}, f"linked to the meal '{partial_meals[0]['name']}'"
-        return {"recipe_id": partial_recipes[0]["id"]}, f"linked to the recipe '{partial_recipes[0]['title']}'"
+    """Meals first, then recipes; an id or an exact name beats a partial one,
+    and a partial match only counts when it is the only one. Anything else is
+    free text — which is the right answer for food that never came through the
+    plan, so no error here, just the payload and a word for the reply. The one
+    error is two meals (or two recipes) with exactly this name."""
+    wanted = _fold(name)
+    meals = [{"id": m["id"], "name": m["name"], "kind": "meal"} for m in await _call("GET", "/meals")]
+    recipes = [{"id": r["id"], "name": r["title"], "kind": "recipe"} for r in await _call("GET", "/recipes")]
+    everything = meals + recipes
+
+    def option(subject: dict) -> str:
+        return f"the {subject['kind']} '{subject['name']}' [id: {subject['id']}]"
+
+    matches = [s for s in everything if s["id"] == wanted]
+    matches = matches or [m for m in meals if _fold(m["name"]) == wanted]
+    matches = matches or [r for r in recipes if _fold(r["name"]) == wanted]
+    if len(matches) > 1:
+        pass_next = "the id of the one it is, or as_text=True to link it to neither"
+        raise _ambiguous(name, matches, matches[0]["kind"], option, pass_next)
+    partial = [s for s in everything if wanted in _fold(s["name"])]
+    if not matches and len(partial) == 1:
+        matches = partial
+    if matches:
+        found = matches[0]
+        return {f"{found['kind']}_id": found["id"]}, f"linked to the {found['kind']} '{found['name']}'"
+    if partial:
+        options = "; ".join(option(s) for s in partial)
+        return {"label": name.strip()}, f"as free text, because the name fits more than one: {options}"
     return {"label": name.strip()}, "as free text — no meal or recipe by that name"
 
 
@@ -900,11 +1079,10 @@ async def add_to_freezer(
     as_text: bool = False,
 ) -> str:
     """Put a batch in the freezer — "four portions of chilli went in the freezer".
-    `name` is matched against the household's meals, then its recipes (an exact
-    name first, then a single partial match) so the batch stays linked to what
-    it is; anything that matches nothing is recorded as free text, which is
-    right for food that never came through the plan ("mum's lasagne", "chicken
-    stock"). `as_text=True` keeps a name as free text even when it would match
+    `name` is matched against the household's meals, then its recipes (an id or
+    an exact name first, then a single partial match) so the batch stays linked
+    to what it is; anything else is recorded as free text, which is right for
+    food that never came through the plan ("mum's lasagne", "chicken stock"). `as_text=True` keeps a name as free text even when it would match
     something. `frozen_on` is YYYY-MM-DD and defaults to today. Every call is a
     new batch, never a merge — two batches frozen apart are two things to eat
     oldest-first, and get_freezer totals them. Nothing else changes: the
@@ -937,25 +1115,28 @@ async def add_to_freezer(
 @mcp.tool()
 async def take_from_freezer(name: str, portions: int = 1, all_of_it: bool = False) -> str:
     """Take portions out of the freezer to eat — "we had the chilli from the
-    freezer". Matches the batch by name and takes from the oldest batch first,
+    freezer". Matches the food by name and takes from its oldest batch first,
     spilling into the next when one runs out; a batch disappears when its last
-    portion goes. Taking more than there is takes what there is. `all_of_it`
-    removes every batch of that name outright — binned, given away, or never
-    there. This is not a cooking and records none: the meal was marked cooked
-    when the batch was made."""
-    wanted = name.lower().strip()
-    if not wanted:
+    portion goes. A name that fits more than one food is refused. A batch id
+    from get_freezer takes from that batch alone. Taking more than there is
+    takes what there is. `all_of_it` removes every batch of that food outright:
+    binned, given away, or never there. This is not a cooking and records none:
+    the meal was marked cooked when the batch was made."""
+    if not name.strip():
         return "Say which batch — get_freezer() lists what is in there."
     if portions < 1 and not all_of_it:
         return "Portions has to be at least 1; all_of_it=True takes a whole batch out."
     try:
         stock = await _call("GET", "/freezer")
-        matches = [item for item in stock["items"] if item["label"].lower() == wanted]
-        matches = matches or [item for item in stock["items"] if wanted in item["label"].lower()]
-        if not matches:
-            labels = sorted({item["label"] for item in stock["items"]})
-            known = ", ".join(labels) or "(the freezer is empty)"
-            return f"Nothing called '{name}' in the freezer. In there: {known}"
+        known = ", ".join(sorted({item["label"] for item in stock["items"]})) or "(the freezer is empty)"
+        matches = _pick_all_named(
+            name,
+            stock["items"],
+            "food in the freezer",
+            name=lambda item: item["label"],
+            describe=_fmt_batch,
+            missing=f"Nothing called '{name}' in the freezer. In there: {known}",
+        )
         label = matches[0]["label"]
         held = sum(item["portions"] for item in matches)
         if all_of_it:
@@ -1030,25 +1211,26 @@ async def add_to_list(name: str, quantity: float | None = None, unit: str | None
     return f"On the list: {item['name']}{_fmt_qty(item)} ({item['aisle']} {item['aisle_label']}){note}"
 
 
-async def _find_item(name: str) -> dict:
+def _fmt_item_option(item: dict) -> str:
+    return f"{item['name']} ({item.get('display') or 'no qty'}) [id: {item['id']}]"
+
+
+async def _list_items(name: str) -> tuple[list[dict], str]:
+    """Every line, staples and already-haves included, and the miss for `name`."""
     data = await _call("GET", "/shopping-list", params={"include_staples": True, "include_excluded": True})
-    wanted = name.lower().strip()
-    exact = [i for i in data["items"] if i["name"] == wanted]
-    if len(exact) == 1:
-        return exact[0]
-    if len(exact) > 1:
-        options = "; ".join(f"{i['name']} ({i['display'] or 'no qty'})" for i in exact)
-        raise ApiError(f"'{name}' matches several lines with different units: {options}. Be more specific.")
-    partial = [i for i in data["items"] if wanted in i["name"]]
-    if len(partial) == 1:
-        return partial[0]
     names = ", ".join(sorted({i["name"] for i in data["items"]})) or "(list is empty)"
-    raise ApiError(f"no list item matching '{name}'. Items on the list: {names}")
+    return data["items"], f"no list item matching '{name}'. Items on the list: {names}"
+
+
+async def _find_item(name: str) -> dict:
+    items, missing = await _list_items(name)
+    return _pick(name, items, "list line", name=lambda i: i["name"], describe=_fmt_item_option, missing=missing)
 
 
 @mcp.tool()
 async def check_off(item_name: str) -> str:
-    """Tick an item off while shopping."""
+    """Tick an item off while shopping. A food can have two lines in different
+    units; that is refused with each line's id, which works here as the name."""
     try:
         item = await _find_item(item_name)
         await _call("PATCH", f"/shopping-list/items/{item['id']}", json={"checked": True})
@@ -1075,16 +1257,14 @@ async def need_staple(item_name: str, needed: bool = True) -> str:
     shop — just that item joins the main list in its aisle; the other staples
     stay hidden. Undo with needed=false ('have it after all')."""
     try:
-        data = await _call("GET", "/shopping-list", params={"include_staples": True, "include_excluded": True})
-        wanted = item_name.lower().strip()
+        items, missing = await _list_items(item_name)
         # A staple is one thing to look for in the cupboard however many lines
         # it has (salt in g and in ml), so every line of it is marked (Q28).
-        lines = [i for i in data["items"] if i["name"] == wanted and i.get("is_staple")]
-        if not lines:
-            item = await _find_item(item_name)
-            if not item.get("is_staple"):
-                return f"{item['name']} isn't a staple — it's on the main list already."
-            lines = [item]
+        lines = _pick_all_named(
+            item_name, items, "list item", name=lambda i: i["name"], describe=_fmt_item_option, missing=missing
+        )
+        if not lines[0].get("is_staple"):
+            return f"{lines[0]['name']} isn't a staple — it's on the main list already."
         for line in lines:
             await _call("PATCH", f"/shopping-list/items/{line['id']}", json={"staple_needed": needed})
     except ApiError as exc:
@@ -1155,22 +1335,28 @@ async def switch_supermarket(name: str) -> str:
     wanted = name.lower().strip()
     try:
         markets = await _call("GET", "/supermarkets")
-        if wanted in ("default", "none", ""):
+        if wanted in ("default", "none"):
             active = [market for market in markets if market["is_active"]]
             if not active:
                 return "Already on the default store-walking order."
             await _call("PATCH", f"/supermarkets/{active[0]['id']}", json={"is_active": False})
             return "Back to the default store-walking order."
-        matches = [market for market in markets if market["name"].lower() == wanted]
-        if not matches:
-            names = ", ".join(market["name"] for market in markets)
-            if not names:
-                return f"No supermarkets saved yet — save_supermarket('{name}', [...]) creates one."
-            return f"No supermarket called '{name}'. Saved: {names}. Or save_supermarket to add it."
-        await _call("PATCH", f"/supermarkets/{matches[0]['id']}", json={"is_active": True})
+        names = ", ".join(market["name"] for market in markets)
+        found = _pick(
+            name,
+            markets,
+            "supermarket",
+            name=lambda market: market["name"],
+            describe=lambda market: f"{market['name']} [id: {market['id']}]",
+            missing=f"No supermarket called '{name}'. Saved: {names}. Or save_supermarket to add it."
+            if names
+            else f"No supermarkets saved yet — save_supermarket('{name}', [...]) creates one.",
+            partial=False,
+        )
+        await _call("PATCH", f"/supermarkets/{found['id']}", json={"is_active": True})
     except ApiError as exc:
         return str(exc)
-    return f"Shopping list now sorts for {matches[0]['name']}."
+    return f"Shopping list now sorts for {found['name']}."
 
 
 @mcp.tool()
@@ -1210,6 +1396,10 @@ async def _find_ingredient(name: str) -> dict:
     # cheese" resolves to the new "soft goat's cheese", so without this a
     # rename could never name the row it is renaming.
     wanted = name.lower().strip()
+    if not wanted:
+        # A blank search returns the whole catalogue, and the first row of it
+        # is nobody's answer.
+        raise ApiError("Say which ingredient: the name was blank, so nothing was changed.")
     ingredients = await _call("GET", "/ingredients", params={"search": wanted})
     exact = [i for i in ingredients if i["name"] == wanted]
     if exact:
@@ -1329,6 +1519,8 @@ async def merge_ingredients(keep: str, duplicates: list[str]) -> str:
     This is not reversible, so only merge things that are the same thing to
     buy. "beef mince" and "minced beef", yes. "garlic" and "garlic bread", no.
     When the user has not asked for a specific merge, confirm it first."""
+    if not keep.strip() or not all(name.strip() for name in duplicates):
+        return "Name every ingredient in the merge: one was blank, so nothing was merged."
     try:
         keeper = await _call("POST", "/ingredients", json={"name": keep})
         duplicate_ids = []

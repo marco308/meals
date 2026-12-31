@@ -121,6 +121,8 @@ struct InvitesView: View {
             invites = try await session.api.invites()
             loaded = true
             errorMessage = nil
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             errorMessage = error.localizedDescription
         }

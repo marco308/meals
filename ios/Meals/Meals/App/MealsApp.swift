@@ -2,58 +2,60 @@ import SwiftUI
 
 @main
 struct MealsApp: App {
-    @State private var session: Session
-    @State private var planStore: PlanStore
-    @State private var recipeStore: RecipeStore
-    @State private var listStore: ShoppingListStore
-    @State private var mealTimes: MealTimes
-
-    init() {
-        // Session first: it checks whether the app's data was already on the
-        // device, before the stores below create the folder.
-        let session = Session()
-        let planStore = PlanStore(api: { session.api })
-        let recipeStore = RecipeStore(api: { session.api })
-        // A token the server no longer accepts signs the app out from the
-        // queue's side too; the queue itself is kept for that account.
-        let listStore = ShoppingListStore(api: { session.api }, onUnauthorized: { session.logOut() })
-
-        // Everything cached belongs to the account and household that fetched
-        // it. The list's cache and queue carry an owner and sort themselves
-        // out; the plan and recipe caches don't, so they go whenever the
-        // account or household they were read under does.
-        session.onAccountChange = { old, new in
-            listStore.accountChanged(from: old, to: new)
-            if !new.signedIn || (old.owner != nil && new.owner != old.owner) {
-                planStore.clearCache()
-                recipeStore.clearCache()
-            }
-        }
-        let mealTimes = MealTimes(plan: { planStore.plan }, signedIn: { session.isAuthenticated })
-        session.onAccountDeleted = { owner in listStore.accountDeleted(owner) }
-        session.announceAccountState()
-
-        _session = State(initialValue: session)
-        _planStore = State(initialValue: planStore)
-        _recipeStore = State(initialValue: recipeStore)
-        _listStore = State(initialValue: listStore)
-        _mealTimes = State(initialValue: mealTimes)
-    }
+    @State private var launch = AppLaunch()
 
     var body: some Scene {
         WindowGroup {
-            RootView()
-                .environment(session)
-                .environment(planStore)
-                .environment(recipeStore)
-                .environment(listStore)
-                .environment(mealTimes)
+            if let services = launch.services {
+                RootView()
+                    .environment(services.session)
+                    .environment(services.planStore)
+                    .environment(services.recipeStore)
+                    .environment(services.listStore)
+                    .environment(services.mealTimes)
+            } else {
+                KeychainWaitView(launch: launch)
+            }
         }
         // Take a finished meal time off the Lock Screen and schedule the next
         // one, reading the plan fresh when there is signal (the cache if not).
         .backgroundTask(.appRefresh(MealTimes.refreshTaskIdentifier)) {
-            await planStore.refresh()
-            await mealTimes.refresh()
+            await launch.refreshInBackground()
+        }
+    }
+}
+
+/// On screen only when the phone won't yet say who is signed in (`AppLaunch`).
+/// Opening the app means the phone is unlocked, so the first try here nearly
+/// always succeeds and this is never seen.
+struct KeychainWaitView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    let launch: AppLaunch
+    @State private var tried = false
+
+    var body: some View {
+        Group {
+            if tried {
+                ContentUnavailableView {
+                    Label("Can't read your sign-in", systemImage: "lock")
+                } description: {
+                    Text("This phone isn't giving Meals access to its saved data. Nothing has been lost. Try again, or restart the phone.")
+                } actions: {
+                    Button("Try again") { launch.open() }
+                        .buttonStyle(.borderedProminent)
+                    Button("Sign in again") { launch.openSignedOut() }
+                }
+            } else {
+                Color.clear
+            }
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            guard phase == .active else { return }
+            launch.open()
+            tried = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            launch.open()
         }
     }
 }
@@ -95,7 +97,7 @@ struct RootView: View {
                 await refreshAndSync()
             }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase, initial: true) { _, phase in
             // Coming back to the foreground is the natural sync point for
             // anything queued while offline — and the natural moment to notice
             // that the server has moved on without us.

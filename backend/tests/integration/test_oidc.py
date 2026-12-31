@@ -27,6 +27,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.models import AuthToken, Household, OidcFlow, User, UserIdentity
+from app.routers import oidc as oidc_router
 from app.services import oidc as oidc_service
 from tests.conftest import create_recipe, register
 
@@ -219,6 +220,17 @@ class TestFirstSignIn:
         assert await count(engine, User) == 1
         assert await count(engine, Household) == 1
 
+    async def test_coming_back_takes_back_the_warning_that_the_account_will_go(self, client, provider, engine):
+        """#328, for the sign-ins that have no password."""
+        await go(client, provider)
+        maker = async_sessionmaker(engine)
+        async with maker() as db:
+            await db.execute(update(Household).values(reap_warned_at=datetime.now(UTC)))
+            await db.commit()
+        assert (await go(client, provider)).status_code == 200
+        async with maker() as db:
+            assert (await db.execute(select(Household.reap_warned_at))).scalar_one() is None
+
     async def test_who_somebody_is_is_the_subject_not_the_email(self, client, provider, engine):
         """OpenID Connect promises only that `sub` is stable. The same person
         with a changed address is still the same account."""
@@ -237,6 +249,66 @@ class TestFirstSignIn:
         assert response.json()["user"]["household_id"] == owner["user"]["household_id"]
         reused = await client.post("/auth/oidc/start", json={"invite_code": code})
         assert reused.status_code == 400  # spent, and said before the trip
+
+    async def test_a_full_server_says_so_in_the_app(self, client, provider, engine, settings_override):
+        """#327: the refusal used to be the API's JSON, at the callback."""
+        await register(client, email="owner@example.com")
+        settings_override(MAX_HOUSEHOLDS="1")
+        response = await go(client, provider)  # which asserts the redirect back
+        assert response.status_code == 503, response.text
+        assert "household" in response.json()["detail"]
+        assert await count(engine, User) == 1
+        assert await count(engine, UserIdentity) == 0
+
+    async def test_a_full_household_says_so_in_the_app_and_keeps_the_code(
+        self, client, provider, engine, settings_override
+    ):
+        owner = await register(client, email="owner@example.com")
+        invite = await client.post("/auth/invites", json={}, headers={"Authorization": f"Bearer {owner['token']}"})
+        settings_override(LIMITS_OVERRIDES='{"ceiling": {"members": 1}}')
+        body = {"invite_code": invite.json()["code"]}
+        refused = await go(client, provider, body=body)
+        assert refused.status_code == 403, refused.text
+        assert "at most 1 member" in refused.json()["detail"]
+        assert await count(engine, User) == 1
+        settings_override(LIMITS_OVERRIDES="{}")
+        assert (await go(client, provider, body=body)).status_code == 200
+
+    async def test_a_full_server_sends_the_iphone_app_back_to_itself(self, client, provider, settings_override):
+        await register(client, email="owner@example.com")
+        settings_override(MAX_HOUSEHOLDS="1")
+        secret = "an-app-secret-of-at-least-32-characters"
+        binding = {"client": "ios", "app_verifier_hash": hashlib.sha256(secret.encode()).hexdigest()}
+        started = await client.post("/auth/oidc/start", json=binding)
+        code, state = provider.approve(started.json()["authorization_url"])
+        back = await client.get("/auth/oidc/callback", params={"code": code, "state": state})
+        assert back.status_code == 303
+        handoff = back.headers["location"].removeprefix("yamp://sso/")
+        answer = await client.post("/auth/oidc/complete", json={"handoff": handoff, "app_verifier": secret})
+        assert answer.status_code == 503
+
+    async def test_an_invite_to_a_household_deleted_meanwhile(self, client, provider, engine, monkeypatch):
+        """#325: the last member deletes their account between this sign-in
+        reading the invite and joining the household it names."""
+        owner = await register(client, email="owner@example.com")
+        invite = await client.post("/auth/invites", json={}, headers={"Authorization": f"Bearer {owner['token']}"})
+        real = oidc_router.email_taken
+
+        async def as_they_leave(db, email):
+            gone = await client.request(
+                "DELETE",
+                "/auth/me",
+                json={"password": "a-strong-password"},
+                headers={"Authorization": f"Bearer {owner['token']}"},
+            )
+            assert gone.json()["household_deleted"] is True
+            return await real(db, email)
+
+        monkeypatch.setattr(oidc_router, "email_taken", as_they_leave)
+        response = await go(client, provider, body={"invite_code": invite.json()["code"]})
+        assert response.status_code == 400, response.text
+        assert "invite code is not valid" in response.json()["detail"]
+        assert await count(engine, User) == 0
 
     async def test_a_bad_invite_is_refused_before_the_trip(self, client, provider):
         response = await client.post("/auth/oidc/start", json={"invite_code": "AAAA-BBBB-CCCC"})
@@ -263,6 +335,22 @@ class TestFirstSignIn:
         assert response.status_code == 409
         assert "link Authentik under Settings" in response.json()["detail"]
         assert await count(engine, UserIdentity) == 0
+
+    async def test_a_nul_in_what_the_provider_says_is_dropped(self, client, provider):
+        """Postgres can't store one, and nobody's name has one (#332)."""
+        response = await go(client, provider, name="Ali\x00ce")
+        assert response.status_code == 200, response.text
+        assert response.json()["user"]["display_name"] == "Alice"
+
+    async def test_a_nul_in_the_providers_refusal_is_dropped(self, client, provider):
+        started = await client.post("/auth/oidc/start", json={})
+        _, state = provider.approve(started.json()["authorization_url"])
+        params = {"state": state, "error": "server_error", "error_description": "bro\x00ken"}
+        back = await client.get("/auth/oidc/callback", params=params)
+        assert back.status_code == 303, back.text
+        handoff = back.headers["location"].removeprefix("/app/#/sso/")
+        answer = await client.post("/auth/oidc/complete", json={"handoff": handoff})
+        assert "(server_error: broken)" in answer.json()["detail"]
 
     async def test_no_email_means_no_account(self, client, provider):
         response = await go(client, provider, email=None)

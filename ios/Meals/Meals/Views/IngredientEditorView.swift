@@ -251,6 +251,8 @@ struct IngredientEditorView: View {
             info = loaded
             noteDraft = loaded.valueNote ?? ""
             aisles = try await session.api.fetchAisles()
+        } catch is CancellationError {
+            // The screen was left; there is nobody to tell.
         } catch {
             errorMessage = error.localizedDescription
         }

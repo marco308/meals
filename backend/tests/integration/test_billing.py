@@ -1050,6 +1050,39 @@ class TestAnEntitlementFollowsOneSubscription:
         async with sessions() as db:
             assert entitlements.describe(await db.get(Household, target)).paid_until.year == 2028
 
+    @pytest.mark.parametrize("ending", [False, True])
+    async def test_dying_before_the_ledger_row_leaves_nothing_half_done(
+        self, client, stripe, sessions, monkeypatch, ending
+    ):
+        """#331: the entitlement was committed before the ledger row, so when
+        the process died in between, the retry was recorded as `ignored`."""
+        await register(client)
+        target = await household_id(sessions)
+        event, outcome = stripe_event(target, event_id="evt_1"), "granted"
+        if ending:
+            assert await webhook(client, event) == "granted"
+            event = stripe_event(target, kind="customer.subscription.deleted", event_id="evt_2", status="canceled")
+            outcome = "revoked"
+        async with sessions() as db:
+            before = (await db.get(Household, target)).paid_until
+        real = billing._record
+
+        async def dies(*_args, **_kwargs):
+            raise RuntimeError("the process was killed")
+
+        monkeypatch.setattr(billing, "_record", dies)
+        body, signed = stripe_post(event)
+        assert (await client.post("/billing/webhook", content=body, headers=signed)).status_code == 500
+        async with sessions() as db:
+            assert (await db.get(Household, target)).paid_until == before
+
+        monkeypatch.setattr(billing, "_record", real)
+        assert await webhook(client, event) == outcome
+        async with sessions() as db:
+            assert (await db.get(Household, target)).paid_until != before
+            rows = (await db.execute(select(BillingEvent.outcome))).scalars().all()
+        assert rows == (["granted", "revoked"] if ending else ["granted"])
+
     async def test_an_incomplete_snapshot_from_the_same_second_does_not_undo_a_payment(self, client, stripe, sessions):
         """At checkout Stripe stamps `created` (incomplete) and `updated`
         (active) within the same second, and delivers them in either order."""

@@ -15,11 +15,12 @@ the freezer because the recipe was deleted, which is why both links are
 import uuid
 from datetime import UTC, date, datetime
 
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import limits
 from app.models import FreezerItem
+from app.schemas.freezer import MAX_PORTIONS
 
 
 def today() -> date:
@@ -73,18 +74,47 @@ async def add_batch(
     return item
 
 
-async def take_portions(db: AsyncSession, item: FreezerItem, portions: int) -> int:
-    """Eat `portions` from a batch and return how many are left.
+async def take_portions(db: AsyncSession, item: FreezerItem, portions: int) -> int | None:
+    """Eat `portions` from a batch and return how many are left, or None if
+    somebody else has just finished it.
 
     Asking for more than there is takes what there is — "we finished the
     chilli" when one portion was left is an answer, not a mistake — and a batch
     with nothing left is deleted rather than kept at zero, so the table only
     ever holds food that is actually in the freezer.
+
+    Both are statements about the row as it is when they run, never about the
+    copy in `item`: two people taking one each have taken two (#324).
     """
-    remaining = max(item.portions - portions, 0)
-    if remaining == 0:
-        await db.delete(item)
-    else:
-        item.portions = remaining
-    await db.flush()
-    return remaining
+    while True:
+        left = await db.scalar(
+            update(FreezerItem)
+            .where(FreezerItem.id == item.id, FreezerItem.portions > portions)
+            .values(portions=FreezerItem.portions - portions)
+            .returning(FreezerItem.portions)
+            .execution_options(synchronize_session=False)
+        )
+        if left is not None:
+            return left
+        emptied = await db.execute(
+            delete(FreezerItem)
+            .where(FreezerItem.id == item.id, FreezerItem.portions <= portions)
+            .execution_options(synchronize_session=False)
+        )
+        if emptied.rowcount:
+            return 0
+        if await db.scalar(select(FreezerItem.id).where(FreezerItem.id == item.id)) is None:
+            return None
+        # Topped up between the two statements: there is enough to take from now.
+
+
+async def add_portions(db: AsyncSession, item: FreezerItem, portions: int) -> int | None:
+    """Put `portions` more in a batch and return how many it holds now, or None
+    if it could not be done: the batch has gone, or it would pass MAX_PORTIONS."""
+    return await db.scalar(
+        update(FreezerItem)
+        .where(FreezerItem.id == item.id, FreezerItem.portions <= MAX_PORTIONS - portions)
+        .values(portions=FreezerItem.portions + portions)
+        .returning(FreezerItem.portions)
+        .execution_options(synchronize_session=False)
+    )

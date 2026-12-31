@@ -17,6 +17,7 @@ writing it.
 """
 
 import json
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -382,6 +383,53 @@ class TestDunning:
             await db.commit()
             assert [notice.kind for notice in await dunning.run(db)] == [dunning.WARNING]
         assert len(smtp) == 2
+
+    async def _two_expiring(self, client, sessions) -> list:
+        ids = []
+        for i, name in enumerate(("First", "Second")):
+            auth = await register(client, email=f"lead{i}@example.com", name=name)
+            ids.append(uuid.UUID(auth["user"]["household_id"]))
+            await self._set_expiry(sessions, ids[-1], timedelta(days=2 + i))
+        return ids
+
+    async def test_a_run_killed_midway_repeats_nobody(self, client, sessions, smtp, monkeypatch):
+        """#331: the marks were committed together after the last email, so a
+        job that died sent everybody before that the same email next time."""
+        await self._two_expiring(client, sessions)
+        send = dunning.send_email
+
+        async def dies_on_the_second(to, *args, **kwargs):
+            if to == "lead1@example.com":
+                raise RuntimeError("killed")
+            await send(to, *args, **kwargs)
+
+        monkeypatch.setattr("app.services.dunning.send_email", dies_on_the_second)
+        async with sessions() as db:
+            with pytest.raises(RuntimeError):
+                await dunning.run(db)
+        monkeypatch.setattr("app.services.dunning.send_email", send)
+        async with sessions() as db:
+            assert [notice.to for notice in await dunning.run(db)] == ["lead1@example.com"]
+        assert len(smtp) == 2
+
+    async def test_renewing_while_the_run_is_sending(self, client, sessions, smtp, monkeypatch):
+        """No email about a year that has just been renewed, and no mark left
+        behind that would cost next year's."""
+        first, second = await self._two_expiring(client, sessions)
+        send = dunning.send_email
+
+        async def both_renew_meanwhile(*args, **kwargs):
+            await send(*args, **kwargs)
+            async with sessions() as db:
+                for household_id in (first, second):
+                    await entitlements.extend(db, await db.get(Household, household_id), days=365)
+
+        monkeypatch.setattr("app.services.dunning.send_email", both_renew_meanwhile)
+        async with sessions() as db:
+            assert [notice.household_id for notice in await dunning.run(db)] == [first]
+        assert len(smtp) == 1
+        for household_id in (first, second):
+            assert (await reload(sessions, household_id)).expiry_warned_at is None
 
     async def test_a_relay_failure_marks_nothing_so_it_retries(
         self, expiring, sessions, settings_override, monkeypatch

@@ -4,7 +4,7 @@ just on the device."""
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import event, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.models import AuthToken
@@ -112,3 +112,53 @@ async def test_expired_sessions_are_purged_on_login_and_logout(client, engine):
     db_session.expire_all()
     assert await session_rows() == 1  # only the registration's session is left
     await db_session.close()
+
+
+async def test_a_token_revoked_while_its_request_is_running_is_a_401(client, engine):
+    """#332: the request had read the row, and its update of `last_used_at`
+    then matched nothing, which the ORM raises for and the caller got a 500."""
+    token = (await register(client))["token"]
+    revoked = []
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def signs_out_first(conn, cursor, statement, *_):
+        if statement.startswith("UPDATE auth_tokens") and not revoked:
+            revoked.append(True)
+            conn.exec_driver_sql("DELETE FROM auth_tokens")
+
+    response = await client.get("/auth/me", headers=_bearer(token))
+    assert revoked
+    assert response.status_code == 401, response.text
+    assert response.json()["detail"] == "invalid or revoked token"
+
+
+async def test_using_a_token_is_written_down_at_most_once_a_minute(client, engine):
+    auth = await register(client)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def last_used() -> datetime | None:
+        async with maker() as db:
+            return (await db.execute(select(AuthToken.last_used_at))).scalar_one()
+
+    async def used(ago: timedelta) -> None:
+        async with maker() as db:
+            await db.execute(update(AuthToken).values(last_used_at=datetime.now(UTC) - ago))
+            await db.commit()
+
+    assert await last_used() is None
+    await client.get("/auth/me", headers=_bearer(auth["token"]))
+    first = await last_used()
+    assert first is not None
+    await client.get("/auth/me", headers=_bearer(auth["token"]))
+    assert await last_used() == first
+    await used(timedelta(minutes=2))
+    stale = await last_used()
+    await client.get("/auth/me", headers=_bearer(auth["token"]))
+    assert await last_used() > stale
+
+
+async def test_the_token_list_shows_the_use_that_asked_for_it(client):
+    auth = await register(client)
+    made = await client.post("/auth/tokens", json={"label": "my AI"}, headers=_bearer(auth["token"]))
+    listed = await client.get("/auth/tokens", headers=_bearer(made.json()["token"]))
+    assert listed.json()[0]["last_used_at"] is not None

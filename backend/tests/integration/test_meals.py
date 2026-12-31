@@ -123,6 +123,13 @@ class TestSameMealTwice:
 
 
 class TestBrowseMeals:
+    async def test_a_wildcard_in_a_search_is_just_a_character(self, auth_client):
+        await create_meal(auth_client, name="50% veg chilli")
+        await create_meal(auth_client, name="Chilli")
+        for search, expected in (("%", ["50% veg chilli"]), ("_", []), ("CHILLI", ["50% veg chilli", "Chilli"])):
+            found = await auth_client.get("/meals", params={"search": search})
+            assert [m["name"] for m in found.json()] == expected
+
     async def test_list_search_and_slot_filter(self, auth_client):
         await create_meal(auth_client, name="Spag bol", slot="dinner")
         await create_meal(auth_client, name="Caesar wraps", slot="lunch")

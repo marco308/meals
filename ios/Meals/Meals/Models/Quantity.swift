@@ -39,6 +39,35 @@ enum MealsUnits {
         "gallon": "1 gallon = 3785 ml",
     ]
 
+    /// The words a quick add reads as a unit: "2 tins tomatoes" is tins, "2 red
+    /// onions" is two of something called red onions (#338). Only for reading
+    /// free text. The amount fields take any word, as the server does.
+    ///
+    /// The server's own vocabulary (`app/services/units.py`), every plural and
+    /// synonym spelled out, with `rejected` read as units too so that "2 cups
+    /// flour" is answered with the conversion. `backend/tests/unit/
+    /// test_ios_quick_add.py` keeps the two in step.
+    static let known: Set<String> = [
+        "g", "gram", "grams", "kg", "kilogram", "kilograms", "ml", "milliliter", "millilitre", "milliliters",
+        "millilitres", "l", "liter", "litre", "liters", "litres",
+        "tsp", "tsps", "teaspoon", "teaspoons", "tbsp", "tbsps", "tablespoon", "tablespoons",
+        "bag", "bags", "ball", "balls", "block", "blocks", "bottle", "bottles", "bunch", "bunches", "can",
+        "cans", "carton", "cartons", "clove", "cloves", "cube", "cubes", "dash", "dashes", "fillet",
+        "fillets", "glass", "glasses", "handful", "handfuls", "head", "heads", "item", "items", "jar", "jars",
+        "knob", "knobs", "leaf", "leaves", "nest", "nests", "pack", "package", "packages", "packet",
+        "packets", "packs", "pinch", "pinches", "pot", "pots", "pouch", "pouches", "punnet", "punnets",
+        "rasher", "rashers", "sachet", "sachets", "sheet", "sheets", "slice", "slices", "sprig", "sprigs",
+        "stalk", "stalks", "stick", "sticks", "tin", "tins", "tub", "tubs", "wedge", "wedges",
+        "tinned", "pc", "pcs", "piece", "pieces", "x",
+        // Plurals of a banned unit that the server lets through as a count.
+        "gallons", "quarts",
+    ]
+
+    static func isKnown(_ word: String) -> Bool {
+        let word = word.lowercased()
+        return known.contains(word) || rejected[word] != nil
+    }
+
     /// A stick is a count of celery or cinnamon and 113 g of butter (#187),
     /// so the server refuses it only when the food is butter. Earlier builds
     /// refused every stick, which was stricter than the server but never
@@ -100,50 +129,79 @@ enum MealsUnits {
     }
 }
 
-/// Reads "200 g frozen peas" — and, since #30, "frozen peas 200g" — into its
+/// Reads "200 g frozen peas" (and, since #30, "frozen peas 200g") into its
 /// parts. Used by the shopping list's quick add and by the meal editor's side
 /// entry, which is why it lives here rather than in either view.
 ///
 /// The glued form is the one people type off a packet, and the old parser
 /// silently folded it into the *name*, minting a canonical ingredient called
-/// "frozen peas 200g". Anything genuinely ambiguous still comes back as a bare
-/// name — the explicit amount fields are the answer there, not more guessing.
+/// "frozen peas 200g". A word is a unit only if it is a known one
+/// (`MealsUnits.known`); any other stays in the name, so "2 red onions" is a
+/// count of red onions (#338). Anything genuinely ambiguous ("size 3 nappies")
+/// still comes back as a bare name: the explicit amount fields are the answer
+/// there, not more guessing.
 enum QuantityParser {
     static func parse(_ text: String) -> (name: String, quantity: Double?, unit: String?) {
         let words = text.split(separator: " ").map(String.init)
         guard words.count >= 2 else { return (text, nil, nil) }
 
-        // "frozen peas 200 g"
-        if words.count >= 3, let quantity = Double(words[words.count - 2]) {
-            return (words.dropLast(2).joined(separator: " "), quantity, words[words.count - 1])
+        // "frozen peas 200 g", and "milk 10 fl oz"
+        for length in [2, 1] where words.count >= length + 2 {
+            let unit = words.suffix(length).joined(separator: " ")
+            // "rice 1 kg," is still an amount, refused below for its comma
+            // rather than saved as a food called "rice 1 kg,".
+            let bare = unit.trimmingCharacters(in: .punctuationCharacters)
+            if MealsUnits.isKnown(bare), let quantity = number(words[words.count - length - 1]) {
+                return (words.dropLast(length + 1).joined(separator: " "), quantity, unit)
+            }
         }
         // "200 g frozen peas"
-        if words.count >= 3, let quantity = Double(words[0]) {
-            return (words.dropFirst(2).joined(separator: " "), quantity, words[1])
+        for length in [2, 1] where words.count >= length + 2 {
+            let unit = words[1...length].joined(separator: " ")
+            if MealsUnits.isKnown(unit), let quantity = number(words[0]) {
+                return (words.dropFirst(length + 1).joined(separator: " "), quantity, unit)
+            }
         }
         // "frozen peas 200g"
-        if let glued = splitGlued(words[words.count - 1]), words.count >= 2 {
+        if let glued = splitGlued(words[words.count - 1]) {
             return (words.dropLast().joined(separator: " "), glued.0, glued.1)
         }
         // "200g frozen peas"
         if let glued = splitGlued(words[0]) {
             return (words.dropFirst().joined(separator: " "), glued.0, glued.1)
         }
-        // "6 eggs" — a count of a thing, which is a natural unit (Q2). Without
-        // this the whole string becomes an ingredient named "6 eggs".
-        if words.count == 2, let quantity = Double(words[0]) {
-            return (words[1], quantity, "item")
+        // "6 eggs", "2 red onions": a count of a thing, which is a natural
+        // unit (Q2). Without this the whole string becomes an ingredient
+        // named "6 eggs".
+        if let quantity = number(words[0]) {
+            return (words.dropFirst().joined(separator: " "), quantity, "item")
         }
         return (text, nil, nil)
     }
 
-    /// "200g" → (200, "g"). nil for anything that isn't digits-then-letters.
+    /// "200g" → (200, "g"). nil for anything that isn't digits then a unit:
+    /// "7up" is a drink.
     private static func splitGlued(_ word: String) -> (Double, String)? {
-        let digits = word.prefix { $0.isNumber || $0 == "." }
-        let rest = word.dropFirst(digits.count)
-        guard !digits.isEmpty, !rest.isEmpty, rest.allSatisfy({ $0.isLetter }),
-              let quantity = Double(digits)
+        let digits = word.prefix { $0.isNumber || $0 == "." || $0 == "," }
+        let rest = String(word.dropFirst(digits.count))
+        guard MealsUnits.isKnown(rest), let quantity = number(String(digits)) else { return nil }
+        return (quantity, rest)
+    }
+
+    /// An amount as people type one: "2", "1.5", "1,5". Only digits, so the
+    /// "nan" of "nan bread" isn't the number `Double` would make of it. A sign
+    /// is read so that "-1 l" is refused rather than becoming a name.
+    ///
+    /// A comma before exactly three digits groups thousands ("1,500 g"), except
+    /// after a zero ("0,250 kg"). Left in the name it would be worse than a
+    /// wrong guess: the server cuts a name at its first comma, and saves a food
+    /// called "1". The web app reads it the same.
+    private static func number(_ word: String) -> Double? {
+        if word.wholeMatch(of: /[1-9]\d{0,2},\d{3}/.asciiOnlyDigits()) != nil {
+            return Double(word.replacing(",", with: ""))
+        }
+        guard word.wholeMatch(of: /-?(\d+(\.\d*)?|\.\d+|\d+,\d{1,2}|0,\d+|\d+,\d{4,})/.asciiOnlyDigits()) != nil
         else { return nil }
-        return (quantity, String(rest))
+        return Double(word.replacing(",", with: "."))
     }
 }

@@ -12,11 +12,22 @@ import SwiftUI
 struct MealEditorView: View {
     enum Mode: Equatable {
         case create
+        /// Opened from the plan's own "add a meal": the new meal goes on it.
+        case createForPlan
         case edit(Meal)
 
         var meal: Meal? {
             if case .edit(let meal) = self { return meal }
             return nil
+        }
+
+        var addsToPlan: Bool { self == .createForPlan }
+
+        /// What the button says is what `save()` does, wherever the editor
+        /// was opened from (#351).
+        var saveLabel: String {
+            if meal != nil { return "Save changes" }
+            return addsToPlan ? "Create and add to plan" : "Create meal"
         }
     }
 
@@ -25,54 +36,93 @@ struct MealEditorView: View {
     @Environment(ShoppingListStore.self) private var listStore
 
     var mode: Mode = .create
-    /// Called with the saved meal so the presenter can add-to-plan and dismiss.
+    /// Called with the saved meal (already on the plan, for `.createForPlan`)
+    /// so the presenter can dismiss.
     let onSaved: (Meal) -> Void
     /// Supplied by a presenter that shows this in a sheet: the editor owns
     /// Cancel so it can warn before throwing away unsaved edits (#31).
     var onCancel: (() -> Void)? = nil
 
-    @State private var name = ""
-    @State private var chosenSlots: Set<String> = ["dinner"]
-    @State private var selectedRecipes: Set<UUID> = []
-    @State private var looseLines: [LooseLine] = []
+    @State private var name: String
+    @State private var chosenSlots: Set<String>
+    @State private var selectedRecipes: Set<UUID>
+    @State private var looseLines: [LooseLine]
     @State private var looseEntry = ""
     @State private var isSaving = false
     @State private var errorMessage: String?
-    @State private var loaded = false
     /// Per-recipe batch-cooking multiple (#32), keyed by recipe id.
-    @State private var scales: [UUID: Double] = [:]
+    @State private var scales: [UUID: Double]
     @State private var editingLine: LooseLine?
     @State private var addingLine = false
     @State private var showDiscardConfirm = false
-    /// What was loaded, to tell a real edit from an untouched form.
-    @State private var baseline: Snapshot?
+    /// What the form opened with, to tell a real edit from an untouched one.
+    @State private var baseline: Snapshot
     @FocusState private var sideFieldFocused: Bool
 
+    /// The meal is already in memory, so the form is complete from its first
+    /// frame. It used to be filled in once the recipe library had been
+    /// fetched, and saving (or typing) before then wiped the meal's recipes
+    /// and sides, or what had been typed (#347).
+    init(mode: Mode = .create, onSaved: @escaping (Meal) -> Void, onCancel: (() -> Void)? = nil) {
+        self.mode = mode
+        self.onSaved = onSaved
+        self.onCancel = onCancel
+        let meal = mode.meal
+        let name = meal?.name ?? ""
+        let slots = meal.map { Set($0.allSlots) } ?? ["dinner"]
+        let recipes = Set(meal?.recipes.map(\.id) ?? [])
+        let scales = Dictionary(
+            meal?.recipes.map { ($0.id, $0.scale ?? 1) } ?? [], uniquingKeysWith: { first, _ in first }
+        )
+        let lines = meal?.looseIngredients.map(\.editable) ?? []
+        _name = State(initialValue: name)
+        _chosenSlots = State(initialValue: slots)
+        _selectedRecipes = State(initialValue: recipes)
+        _scales = State(initialValue: scales)
+        _looseLines = State(initialValue: lines)
+        _baseline = State(
+            initialValue: Snapshot(name: name, slots: slots, recipes: recipes, scales: scales, looseLines: lines)
+        )
+    }
+
     /// Everything the save button would send, in a comparable shape.
-    private struct Snapshot: Equatable {
+    struct Snapshot: Equatable {
         var name: String
         var slots: Set<String>
         var recipes: Set<UUID>
         var scales: [UUID: Double]
         var lines: [String]
-    }
 
-    private var snapshot: Snapshot {
-        Snapshot(
-            name: name,
-            slots: chosenSlots,
-            recipes: selectedRecipes,
-            scales: scales.filter { selectedRecipes.contains($0.key) },
-            lines: looseLines.map { line in
+        init(
+            name: String, slots: Set<String>, recipes: Set<UUID>, scales: [UUID: Double], looseLines: [LooseLine]
+        ) {
+            self.name = name
+            self.slots = slots
+            self.recipes = recipes
+            self.scales = scales.filter { recipes.contains($0.key) }
+            self.lines = looseLines.map { line in
                 let amount = line.quantity.map { "\($0)" } ?? ""
                 return "\(line.name)|\(amount)|\(line.unit ?? "")"
             }
-        )
+        }
     }
 
-    private var hasUnsavedChanges: Bool {
-        guard let baseline else { return false }
-        return snapshot != baseline
+    var snapshot: Snapshot {
+        Snapshot(name: name, slots: chosenSlots, recipes: selectedRecipes, scales: scales, looseLines: looseLines)
+    }
+
+    private var hasUnsavedChanges: Bool { snapshot != baseline }
+
+    private var recipeOptions: [RecipeSummary] {
+        Self.recipeOptions(for: mode.meal, library: recipeStore.library)
+    }
+
+    /// The library, plus any of the meal's own recipes it doesn't have yet:
+    /// what the meal is made of shows ticked before the library has loaded,
+    /// and with no signal to load it.
+    static func recipeOptions(for meal: Meal?, library: [RecipeSummary]) -> [RecipeSummary] {
+        let known = Set(library.map(\.id))
+        return (meal?.recipes ?? []).filter { !known.contains($0.id) } + library
     }
 
     /// Offered in meal-of-the-day order, the order the server stores them in.
@@ -94,13 +144,13 @@ struct MealEditorView: View {
     /// recipes' titles when the field is left empty (#3 — a recipe-only meal
     /// shouldn't force re-typing a name the recipe already has).
     private var resolvedName: String {
-        Self.resolvedName(typed: name, selectedRecipes: selectedRecipes, library: recipeStore.recipes)
+        Self.resolvedName(typed: name, selectedRecipes: selectedRecipes, library: recipeOptions)
     }
 
     /// The recipe-derived fallback name, surfaced as the name field's
     /// placeholder so the default is visible before saving.
     private var namePlaceholder: String {
-        let fallback = Self.resolvedName(typed: "", selectedRecipes: selectedRecipes, library: recipeStore.recipes)
+        let fallback = Self.resolvedName(typed: "", selectedRecipes: selectedRecipes, library: recipeOptions)
         return fallback.isEmpty ? "Meal name (e.g. Cottage pie with peas)" : fallback
     }
 
@@ -136,16 +186,16 @@ struct MealEditorView: View {
             }
 
             Section {
-                if recipeStore.recipes.isEmpty {
+                if recipeOptions.isEmpty {
                     Text(
-                        recipeStore.isOffline
+                        recipeStore.isLibraryOffline
                             ? "Can't reach the server, and no saved copy of the library yet."
                             : "No recipes in the library yet — a meal can be just a name and sides."
                     )
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 }
-                ForEach(recipeStore.recipes) { recipe in
+                ForEach(recipeOptions) { recipe in
                     VStack(alignment: .leading, spacing: 4) {
                         Button {
                             if selectedRecipes.contains(recipe.id) {
@@ -234,7 +284,7 @@ struct MealEditorView: View {
                     if isSaving {
                         ProgressView().frame(maxWidth: .infinity)
                     } else {
-                        Text(isEditing ? "Save changes" : "Create and add to plan")
+                        Text(mode.saveLabel)
                             .frame(maxWidth: .infinity)
                             .fontWeight(.semibold)
                     }
@@ -290,19 +340,7 @@ struct MealEditorView: View {
                 }
             }
         }
-        .task {
-            await recipeStore.refresh()
-            guard !loaded else { return }  // don't stomp edits if the task re-runs
-            loaded = true
-            if let meal = mode.meal {
-                name = meal.name
-                chosenSlots = Set(meal.allSlots)
-                selectedRecipes = Set(meal.recipes.map(\.id))
-                scales = Dictionary(uniqueKeysWithValues: meal.recipes.map { ($0.id, $0.scale ?? 1) })
-                looseLines = meal.looseIngredients.map(\.editable)
-            }
-            baseline = snapshot
-        }
+        .task { await recipeStore.loadLibrary() }
     }
 
     private func scaleBinding(_ recipeId: UUID) -> Binding<Double> {
@@ -385,6 +423,10 @@ struct MealEditorView: View {
                     scales: scales,
                     looseIngredients: looseLines
                 )
+                // The meal exists whether or not this lands, so the editor
+                // closes either way: saving again would make a second one. The
+                // Plan tab underneath says what went wrong.
+                if let saved, mode.addsToPlan { await planStore.addMeal(saved) }
             }
             if let saved {
                 onSaved(saved)

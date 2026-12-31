@@ -1,11 +1,13 @@
 import uuid
+from datetime import datetime
 
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import limits
+from app.database import insert_if_absent
 from app.deps import CurrentUser, DbSession
 from app.models import Plan, PlanMeal
 from app.models.users import utcnow
@@ -31,9 +33,10 @@ async def _add_meal_to_plan(db: AsyncSession, household_id: uuid.UUID, plan: Pla
     meal = await get_meal(db, household_id, meal_id)
     if meal is None:
         raise HTTPException(status_code=422, detail=f"meal {meal_id} not found; list meals via GET /meals")
-    duplicate = await db.execute(select(PlanMeal).where(PlanMeal.plan_id == plan.id, PlanMeal.meal_id == meal_id))
-    if duplicate.first() is not None:
-        raise HTTPException(status_code=409, detail=f"meal '{meal.name}' is already in plan '{plan.label}'")
+    already_there = HTTPException(status_code=409, detail=f"meal '{meal.name}' is already in plan '{plan.label}'")
+    this_link = select(PlanMeal).where(PlanMeal.plan_id == plan.id, PlanMeal.meal_id == meal_id)
+    if (await db.execute(this_link)).first() is not None:
+        raise already_there
     # Last, and in this helper rather than in the endpoint. Last, because the
     # two refusals above add no row and so cannot cross a limit — a retried add
     # of a meal already on a full plan has to hear "it is already there", not be
@@ -41,9 +44,9 @@ async def _add_meal_to_plan(db: AsyncSession, household_id: uuid.UUID, plan: Pla
     # /plans with copy_from_plan_id) reaches this in a loop and has to stop at
     # the same line.
     await limits.enforce(db, household_id, "plan_meals", within=plan.id)
-    plan_meal = PlanMeal(plan_id=plan.id, meal_id=meal_id)
-    db.add(plan_meal)
-    await db.flush()
+    if not await insert_if_absent(db, PlanMeal, plan_id=plan.id, meal_id=meal_id):
+        raise already_there  # by another request, since the check above
+    plan_meal = (await db.execute(this_link)).scalar_one()
     if plan.status == "active":
         active_list = await get_active_list(db, household_id)
         await add_meal_contributions(db, active_list, plan_meal, meal)
@@ -170,6 +173,23 @@ async def remove_meal(plan_meal_id: uuid.UUID, plan_id: uuid.UUID, user: Current
     return plan_out(fresh)
 
 
+async def _set_cooked_at(db: AsyncSession, plan_meal: PlanMeal, cooked_at: datetime | None) -> bool:
+    """Tick or un-tick a meal as cooked, and say whether that changed anything.
+    One conditional UPDATE, so of two devices pressing it together only one
+    writes (or takes back) the cooking that goes with it."""
+    before = PlanMeal.cooked_at.is_(None) if cooked_at is not None else PlanMeal.cooked_at.is_not(None)
+    changed = await db.execute(
+        update(PlanMeal)
+        .where(PlanMeal.id == plan_meal.id, before)
+        .values(cooked_at=cooked_at)
+        .execution_options(synchronize_session=False)
+    )
+    if changed.rowcount == 0:
+        return False
+    await db.refresh(plan_meal, ["cooked_at"])
+    return True
+
+
 @router.post("/{plan_id}/meals/{plan_meal_id}/cooked", response_model=PlanOut)
 async def mark_cooked(plan_meal_id: uuid.UUID, plan_id: uuid.UUID, user: CurrentUser, db: DbSession) -> PlanOut:
     """Mark a meal option as cooked — the hook for future 'what do we
@@ -183,8 +203,7 @@ async def mark_cooked(plan_meal_id: uuid.UUID, plan_id: uuid.UUID, user: Current
             status_code=404,
             detail="that meal is not in this plan; use the plan-meal ids from GET /plans/current",
         )
-    if plan_meal.cooked_at is None:
-        plan_meal.cooked_at = utcnow()
+    if await _set_cooked_at(db, plan_meal, utcnow()):
         meal = await get_meal(db, user.household_id, plan_meal.meal_id)
         if meal is not None:
             await record_cooked(db, user.household_id, plan_meal, meal, user.id)
@@ -214,8 +233,7 @@ async def undo_mark_cooked(plan_meal_id: uuid.UUID, plan_id: uuid.UUID, user: Cu
             status_code=404,
             detail="that meal is not in this plan; use the plan-meal ids from GET /plans/current",
         )
-    if plan_meal.cooked_at is not None:
-        plan_meal.cooked_at = None
+    if await _set_cooked_at(db, plan_meal, None):
         await undo_cooked(db, plan_meal)
     await db.commit()
     fresh = await get_plan(db, user.household_id, plan.id)

@@ -308,7 +308,11 @@ enum ValueTier: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-struct RecipeLine: Codable, Identifiable, Equatable, Sendable {
+/// One ingredient line of a recipe or meal. Not `Identifiable`: the API sends no
+/// id for the line itself, and `ingredientId` is the food's, which two lines can
+/// share (butter for the pastry, butter for the filling). Lists of them go
+/// through `rows` (#349).
+struct RecipeLine: Codable, Equatable, Sendable {
     let ingredientId: UUID
     let name: String
     let aisle: String
@@ -323,7 +327,6 @@ struct RecipeLine: Codable, Identifiable, Equatable, Sendable {
     /// "tsp"/"tbsp" when an ml amount was written in spoons (Q28).
     var displayUnit: String? = nil
 
-    var id: UUID { ingredientId }
     var tier: ValueTier { ValueTier(raw: valueTier) }
 
     /// The line as an editor holds it: back in the spoons it was written in,
@@ -341,6 +344,32 @@ struct RecipeLine: Codable, Identifiable, Equatable, Sendable {
         var line = editable
         line.raw = raw
         return line
+    }
+}
+
+/// A recipe line with an identity a list can use: the food, and which of its
+/// lines this is. It follows a line that is dragged to a new place, which its
+/// position alone would not.
+struct RecipeLineRow: Identifiable, Equatable, Sendable {
+    struct ID: Hashable, Sendable {
+        let ingredientId: UUID
+        let occurrence: Int
+    }
+
+    let id: ID
+    /// Where the line is in the whole list.
+    let index: Int
+    let line: RecipeLine
+}
+
+extension [RecipeLine] {
+    var rows: [RecipeLineRow] {
+        var seen: [UUID: Int] = [:]
+        return enumerated().map { index, line in
+            let occurrence = seen[line.ingredientId, default: 0]
+            seen[line.ingredientId] = occurrence + 1
+            return RecipeLineRow(id: .init(ingredientId: line.ingredientId, occurrence: occurrence), index: index, line: line)
+        }
     }
 }
 
@@ -373,6 +402,14 @@ struct Recipe: Codable, Identifiable, Equatable, Sendable {
     var cookedSummary: String? { CookedHistory.summary(times: timesCooked, lastCookedAt: lastCookedAt) }
     var cookSteps: [RecipeStep] { steps ?? [] }
     var stepsWrittenByAssistant: Bool { stepsSource == "ai" }
+
+    /// Cook mode's "Everything else": every line whose food `step` doesn't
+    /// use. A step names foods, not lines, so a food on two lines is on both
+    /// or neither.
+    func rows(besides step: RecipeStep) -> [RecipeLineRow] {
+        let here = Set(step.ingredients.map(\.ingredientId))
+        return ingredients.rows.filter { !here.contains($0.line.ingredientId) }
+    }
 }
 
 /// One step of a recipe's method, with the ingredients it uses (Q29).
@@ -387,13 +424,13 @@ struct RecipeStep: Codable, Identifiable, Equatable, Sendable {
     var id: Int { number }
 }
 
-struct StepIngredient: Codable, Identifiable, Equatable, Sendable {
+/// Not `Identifiable`: an assistant may list a food twice in one step, with an
+/// amount for each.
+struct StepIngredient: Codable, Equatable, Sendable {
     let ingredientId: UUID
     let name: String
     /// How much this step uses; nil when it uses it again without more.
     let amount: String?
-
-    var id: UUID { ingredientId }
 }
 
 /// The household's own assistant, as GET /household/assistant describes it.

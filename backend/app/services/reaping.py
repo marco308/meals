@@ -20,7 +20,10 @@ Such a household is emailed once, and deleted `REAP_WARNING_DAYS` after that
 email went, unless somebody came back in between, which clears the mark so the
 next idle spell earns its own warning. A relay failure marks nothing, so no
 household is ever deleted on a warning it did not get: with no SMTP, nothing is
-warned and so nothing is reaped. Deleting is `accounts.delete_user`, the same
+warned and so nothing is reaped. Coming back clears the mark there and then
+(`accounts.came_back`), since signing out again deletes the token that would
+have shown it, and all of the above is checked once more, with the household
+locked, right before it is deleted (#328). Deleting is `accounts.delete_user`, the same
 path `DELETE /auth/me` takes for a last member.
 
 Off unless `REAP_ABANDONED_AFTER_DAYS` is set, so a self-hosted instance never
@@ -53,7 +56,7 @@ from app.models import (
     User,
 )
 from app.observability import log_event
-from app.services.accounts import delete_user, household_user_count
+from app.services.accounts import delete_user, household_user_count, lock_households
 from app.services.mailer import EmailSendFailed, mail_text, send_email
 
 WARNING = "warning"
@@ -219,14 +222,32 @@ async def run(db: AsyncSession, *, now: datetime | None = None, dry_run: bool = 
         log_event("reaping.warned", household_id=notice.household_id)
 
     for notice in (notice for notice in notices if notice.kind == REAP):
-        user = await db.get(User, notice.user_id)
-        if user is None or user.household_id != notice.household_id:
+        user = await _still_due(db, notice, now=now)
+        if user is None:
+            await db.rollback()  # lets the household go
             continue
         await delete_user(db, user)
         await db.commit()
         done.append(notice)
         log_event("household.reaped", household_id=notice.household_id, user_id=notice.user_id)
     return done
+
+
+async def _still_due(db: AsyncSession, notice: Notice, *, now: datetime) -> User | None:
+    """The member to delete, if everything that made this household due holds
+    at this moment. `review` looked before any of the warnings went out, and
+    sending those can take a while.
+
+    The household is locked first and stays so until the commit, so somebody
+    signing in either is seen here or finds the account already gone."""
+    household = (await lock_households(db, notice.household_id)).get(notice.household_id)
+    user = await db.get(User, notice.user_id, populate_existing=True)
+    if household is None or user is None or household.lead_user_id != user.id or user.household_id != household.id:
+        return None
+    grace = timedelta(days=get_settings().reap_warning_days)
+    if household.reap_warned_at is None or _aware(household.reap_warned_at) + grace > now:
+        return None
+    return user if await _abandoned(db, household, user, now=now) else None
 
 
 def _message(notice: Notice) -> tuple[str, str]:

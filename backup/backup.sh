@@ -28,7 +28,8 @@ DUMP_TIMEOUT_S="${DUMP_TIMEOUT_S:-3600}"
 
 DAILY_DIR="${BACKUP_DIR}/daily"
 WEEKLY_DIR="${BACKUP_DIR}/weekly"
-# Which ISO week the weekly slot already holds. A marker beats parsing week
+# Which ISO week the local weekly slot already holds (what is offsite is asked
+# of the remote itself, below). A marker beats parsing week
 # numbers back out of file names, and it keeps the two directories to one
 # naming scheme so retention is the same three lines for both.
 WEEK_MARKER="${WEEKLY_DIR}/.week"
@@ -73,6 +74,11 @@ fail() {
     exit 1
 }
 
+# What a run has half made: the dump before it is verified, and the directory
+# gpg encrypts it in. Both are as big as the database.
+partial=""
+scratch=""
+
 # Every run ends in exactly one event line, including the ways of ending nobody
 # thought of: an alert that watches for "a successful backup happened" is only
 # as good as the guarantee that an unsuccessful one says so.
@@ -82,7 +88,15 @@ on_exit() {
     if [ "${_logged}" = "0" ] && [ "${_status}" != "0" ]; then
         log_event backup outcome=error stage=unexpected detail="the run exited with status ${_status}"
     fi
+    # However the run ended: a dump that failed its check used to stay behind,
+    # and a few nights of those fill the disk the good ones need.
+    [ -z "${partial}" ] || rm -f "${partial}" || true
+    [ -z "${scratch}" ] || rm -rf "${scratch}" || true
+    exit "${_status}"
 }
+# EXIT alone, and not TERM: the shell would hold a trapped TERM until its
+# child finished, so the RUN_TIMEOUT_S in entrypoint.sh could no longer stop a
+# run stuck in rclone. What a killed run leaves is swept by the next one, below.
 trap on_exit EXIT
 
 # ------------------------------------------------------------------ setup
@@ -101,6 +115,13 @@ export PGUSER="${PGUSER:-meals}"
 export PGDATABASE="${PGDATABASE:-meals}"
 
 mkdir -p "${DAILY_DIR}" "${WEEKLY_DIR}"
+
+# Leftovers of runs that were killed, or that predate the trap above. The age
+# keeps this off a run that is still going (this script may be run by hand
+# while the nightly one is): a dump being written has a fresh mtime.
+SCRATCH_ROOT="${TMPDIR:-/tmp}"
+find "${DAILY_DIR}" "${WEEKLY_DIR}" -name '.meals-*.dump.part' -mmin +720 -exec rm -f {} + 2>/dev/null || true
+find "${SCRATCH_ROOT}" -maxdepth 1 -name 'meals-backup.*' -mmin +720 -exec rm -rf {} + 2>/dev/null || true
 
 if [ -n "${RCLONE_REMOTE}" ]; then
     if [ -z "${BACKUP_PASSPHRASE_FILE}" ]; then
@@ -158,11 +179,9 @@ ${dump_timeout} pg_dump --format=custom --compress=9 --file="${partial}" || dump
 case "${dump_status}" in
     0) ;;
     124 | 143)
-        rm -f "${partial}"
         fail dump "pg_dump did not finish within ${DUMP_TIMEOUT_S}s and was killed"
         ;;
     *)
-        rm -f "${partial}"
         fail dump "pg_dump failed with status ${dump_status}"
         ;;
 esac
@@ -178,12 +197,16 @@ bytes="$(wc -c < "${final}" | tr -d ' ')"
 
 # Grandfather-father-son, cheaply: the first dump of each ISO week is also
 # hard-linked into weekly/, so it costs no disk until daily/ expires its copy.
-promoted=0
 week="$(date -u +%G-W%V)"
 if [ "$(cat "${WEEK_MARKER}" 2>/dev/null || true)" != "${week}" ]; then
-    ln "${final}" "${WEEKLY_DIR}/${name}" 2>/dev/null || cp "${final}" "${WEEKLY_DIR}/${name}"
+    if ! ln "${final}" "${WEEKLY_DIR}/${name}" 2>/dev/null; then
+        # No hard links here, so copy, under a name that does not count as a
+        # backup until the copy is whole.
+        partial="${WEEKLY_DIR}/.${name}.part"
+        cp "${final}" "${partial}"
+        mv "${partial}" "${WEEKLY_DIR}/${name}"
+    fi
     printf '%s\n' "${week}" > "${WEEK_MARKER}"
-    promoted=1
 fi
 
 # Names are UTC timestamps, so a reverse sort is newest-first and retention is
@@ -208,23 +231,39 @@ offsite="skipped"
 if [ -n "${RCLONE_REMOTE}" ]; then
     offsite="error"
     # gpg wants a home it can write to, and the container has no real user.
-    GNUPGHOME="$(mktemp -d)"
-    export GNUPGHOME
-    encrypted="${GNUPGHOME}/${name}.gpg"
+    scratch="$(mktemp -d "${SCRATCH_ROOT}/meals-backup.XXXXXX")"
+    export GNUPGHOME="${scratch}"
 
     # Symmetric AES-256: the only thing needed to read a dump back is the
     # passphrase, which lives in a password manager rather than as a key file
     # that can be lost alongside the server it protects.
-    gpg --batch --yes --quiet --pinentry-mode loopback \
-        --passphrase-file "${BACKUP_PASSPHRASE_FILE}" \
-        --symmetric --cipher-algo AES256 \
-        --output "${encrypted}" "${final}" || fail offsite "gpg could not encrypt the dump"
+    encrypt() {
+        gpg --batch --yes --quiet --pinentry-mode loopback \
+            --passphrase-file "${BACKUP_PASSPHRASE_FILE}" \
+            --symmetric --cipher-algo AES256 \
+            --output "$2" "$1" || fail offsite "gpg could not encrypt the dump"
+    }
+    encrypt "${final}" "${scratch}/${name}.gpg"
+    rclone copyto "${scratch}/${name}.gpg" "${RCLONE_REMOTE}/daily/${name}.gpg" || fail offsite "rclone could not upload the dump"
 
-    rclone copyto "${encrypted}" "${RCLONE_REMOTE}/daily/${name}.gpg" || fail offsite "rclone could not upload the dump"
-    if [ "${promoted}" = "1" ]; then
-        rclone copyto "${encrypted}" "${RCLONE_REMOTE}/weekly/${name}.gpg" || fail offsite "rclone could not upload the weekly dump"
-    fi
-    rm -rf "${GNUPGHOME}"
+    # The offsite weekly slot holds what the local one does, so upload whatever
+    # it is missing rather than only a dump promoted by this run: an upload that
+    # failed on Monday is made good on Tuesday, or in a later week for as long
+    # as the local copy is kept. The remote is asked instead of a marker file,
+    # so nothing on disk can claim an upload that never happened. A listing that
+    # fails reads as empty (so does a first run's missing directory), and the
+    # worst that costs is sending the same names again.
+    weekly_there="$(rclone lsf "${RCLONE_REMOTE}/weekly" --include 'meals-*.dump.gpg' 2>/dev/null || true)"
+    for _dump in "${WEEKLY_DIR}"/meals-*.dump; do
+        [ -e "${_dump}" ] || continue
+        _copy="$(basename "${_dump}").gpg"
+        if printf '%s\n' "${weekly_there}" | grep -Fqx "${_copy}"; then
+            continue
+        fi
+        [ -e "${scratch}/${_copy}" ] || encrypt "${_dump}" "${scratch}/${_copy}"
+        rclone copyto "${scratch}/${_copy}" "${RCLONE_REMOTE}/weekly/${_copy}" || fail offsite "rclone could not upload the weekly dump"
+        rm -f "${scratch}/${_copy}"
+    done
 
     # Remote retention deliberately *deletes named files* rather than syncing
     # the local directory: a sync mirrors deletions, so the morning after the

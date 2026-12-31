@@ -110,7 +110,7 @@ async def list_ingredients(
         select(Ingredient).where(Ingredient.household_id == user.household_id).order_by(*_sort_order(sort, aisle_order))
     )
     if search:
-        query = query.where(Ingredient.name.ilike(f"%{search.lower()}%"))
+        query = query.where(Ingredient.name.icontains(search.lower(), autoescape=True))
     if name is not None:
         query = query.where(Ingredient.name == canonical_ingredient_name(name))
     if staples_only:
